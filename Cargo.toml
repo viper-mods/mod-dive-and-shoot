@@ -1,7 +1,7 @@
 [package]
 name = "viper-dive-and-shoot"
 description = "Max Payne 3-style Shootdodge dive & combat roll while shooting guns on land, with optional bullet time, Aim+Jump auto-trigger, brief dodge i-frames, and rebindable 1 hotkey."
-version = "0.1.19"
+version = "0.1.20"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false

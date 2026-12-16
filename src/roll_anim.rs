@@ -130,14 +130,28 @@ const POSE_FULL_ANGLE_RAD: f32 = 1.35;
 const AIM_SMOOTH_RATE_S: f32 = 18.0;
 const BODY_ROLL_SMOOTH_RATE_S: f32 = 10.5;
 const CRAWL_SWAY_SMOOTH_RATE_S: f32 = 14.0;
+const GROUND_DROP_SMOOTH_RATE_S: f32 = 14.0;
+const SLOPE_SMOOTH_RATE_S: f32 = 11.0;
+const GROUND_W_SMOOTH_RATE_S: f32 = 12.0;
+const CRAWL_STRIDE_SMOOTH_RATE_S: f32 = 14.0;
 /// Athletic tucked Combat Roll peak limb articulation angles (rad, multiplied by C2 `sin(pi*s)^2`).
 const ROLL_SPINE1_CURL_RAD: f32 = 0.16; // ~9 deg
 const ROLL_SPINE3_CURL_RAD: f32 = 0.18; // ~10 deg
 const ROLL_SPINE4_CURL_RAD: f32 = 0.19; // ~11 deg (total ~30 deg shoulder tuck)
 const ROLL_THIGH_TUCK_RAD: f32 = 1.00; // ~57 deg hip flexion (knees pulled tightly toward chest)
 const ROLL_KNEE_TUCK_RAD: f32 = 1.60; // ~92 deg knee flexion (heels tucked cleanly back)
-/// Gentle athletic knee bend (rad, ~18 deg) during Shootdodge Dive & Prone so legs stay natural.
+/// Gentle athletic knee bend (rad, ~18 deg) during airborne Shootdodge Dive.
 const SHOOTDODGE_KNEE_FLEX_RAD: f32 = 0.31;
+/// Ground-hugging prone rest & crawl knee/hip articulation (rad): keeps calves & boots flush on
+/// pavement instead of floating upward, and fades to 0 when supine so calves never clip underground.
+const PRONE_REST_KNEE_FLEX_RAD: f32 = 0.05; // ~2.9 deg
+const PRONE_CRAWL_KNEE_FLEX_RAD: f32 = 0.07; // ~4.0 deg subtle stride push
+const PRONE_CRAWL_HIP_SPLAY_RAD: f32 = 0.20; // ~11.5 deg horizontal ground-parallel low-crawl splay
+/// Clamps for live terrain slope alignment and ground-drop adjustment during Prone / Crawl.
+pub const PRONE_MAX_SLOPE_PITCH_RAD: f32 = 0.55; // ~31.5 deg uphill/downhill
+pub const PRONE_MAX_SLOPE_ROLL_RAD: f32 = 0.42; // ~24 deg cross-slope
+const PRONE_DROP_ADJ_MIN: f32 = -0.55;
+const PRONE_DROP_ADJ_MAX: f32 = 0.35;
 /// Upper-body hierarchical aim distribution across Spine1 (25%), Spine3 (30%), Spine4+Arms+Head (45%).
 const TIER1_WEIGHT: f32 = 0.25;
 const TIER2_WEIGHT: f32 = 0.30;
@@ -146,7 +160,7 @@ const TIER3_WEIGHT: f32 = 0.45;
 const AIM_MAX_DELTA_RAD: f32 = 2.25;
 
 /// Pelvis-centered pivot height in RAGE9 object space (m).
-const ROLL_PIVOT_Z: f32 = 0.045;
+pub const ROLL_PIVOT_Z: f32 = 0.045;
 /// Peak downward tuck toward the ground mid-roll (m), easing C2 `0 -> -0.34 -> 0`.
 const ROLL_TUCK_DROP_Z: f32 = 0.34;
 
@@ -205,6 +219,17 @@ static AIM_DIR_LOCAL_BITS: [AtomicU32; 3] = [
 /// Target & render-FPS smoothed body roll-over angle (rad) around the horizontal spine axis.
 static BODY_ROLL_TARGET_BITS: AtomicU32 = AtomicU32::new(0);
 static BODY_ROLL_RAD_BITS: AtomicU32 = AtomicU32::new(0);
+/// Target & render-FPS smoothed terrain-grounding & crawl articulation state (`v0.1.20`).
+static PRONE_GROUND_W_TARGET_BITS: AtomicU32 = AtomicU32::new(0);
+static PRONE_GROUND_W_CUR_BITS: AtomicU32 = AtomicU32::new(0);
+static GROUND_DROP_ADJ_TARGET_BITS: AtomicU32 = AtomicU32::new(0);
+static GROUND_DROP_ADJ_CUR_BITS: AtomicU32 = AtomicU32::new(0);
+static SLOPE_PITCH_TARGET_BITS: AtomicU32 = AtomicU32::new(0);
+static SLOPE_PITCH_CUR_BITS: AtomicU32 = AtomicU32::new(0);
+static SLOPE_ROLL_TARGET_BITS: AtomicU32 = AtomicU32::new(0);
+static SLOPE_ROLL_CUR_BITS: AtomicU32 = AtomicU32::new(0);
+static CRAWL_STRIDE_TARGET_BITS: AtomicU32 = AtomicU32::new(0);
+static CRAWL_STRIDE_CUR_BITS: AtomicU32 = AtomicU32::new(0);
 /// Last millisecond at which per-frame exponential smoothing advanced (dedupes multi-pass calls).
 static LAST_SMOOTH_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -219,13 +244,16 @@ static LAST_SMOOTH_MS: AtomicU64 = AtomicU64::new(0);
 /// - `7` = Right Calf (+ Right Foot / Toes)
 static UPPER_CACHE_SKEL: AtomicUsize = AtomicUsize::new(0);
 static UPPER_CACHE_ACTIVE: AtomicU32 = AtomicU32::new(0);
+static PELVIS_SLOT: AtomicU16 = AtomicU16::new(INVALID_SLOT);
 static SPINE1_SLOT: AtomicU16 = AtomicU16::new(INVALID_SLOT);
 static SPINE3_SLOT: AtomicU16 = AtomicU16::new(INVALID_SLOT);
 static SPINE4_SLOT: AtomicU16 = AtomicU16::new(INVALID_SLOT);
 static L_THIGH_SLOT: AtomicU16 = AtomicU16::new(INVALID_SLOT);
 static L_CALF_SLOT: AtomicU16 = AtomicU16::new(INVALID_SLOT);
+static L_FOOT_SLOT: AtomicU16 = AtomicU16::new(INVALID_SLOT);
 static R_THIGH_SLOT: AtomicU16 = AtomicU16::new(INVALID_SLOT);
 static R_CALF_SLOT: AtomicU16 = AtomicU16::new(INVALID_SLOT);
+static R_FOOT_SLOT: AtomicU16 = AtomicU16::new(INVALID_SLOT);
 static TIER_MASK: [AtomicU8; MAX_ACTIVE_BONES] = [const { AtomicU8::new(0) }; MAX_ACTIVE_BONES];
 
 /// Telemetry counters for diagnostics & headless live verification.
@@ -242,6 +270,8 @@ static HAIR_MAX_ORIG_WEIGHT_BYTE: AtomicU8 = AtomicU8::new(0);
 static HAIR_NORMAL_PLAYER_CALLS: AtomicU64 = AtomicU64::new(0);
 static HAIR_BOUNDS_REFRESHED_CALLS: AtomicU64 = AtomicU64::new(0);
 static HAIR_BOUNDS_RESET_BUDGET: AtomicU32 = AtomicU32::new(0);
+static GROUNDING_LAST_DROP_BITS: AtomicU32 = AtomicU32::new(0);
+static GROUNDING_MAX_SLOPE_DEG_BITS: AtomicU32 = AtomicU32::new(0);
 
 // ---------------------------------------------------------------------------
 // Pure `no_std` trig, quaternion & rigid-body pose math
@@ -261,7 +291,7 @@ fn sqrt_f32(x: f32) -> f32 {
 }
 
 #[inline]
-fn sin_cos_f32(mut x: f32) -> (f32, f32) {
+pub fn sin_cos_f32(mut x: f32) -> (f32, f32) {
     if !x.is_finite() {
         return (0.0, 1.0);
     }
@@ -615,34 +645,99 @@ impl RigidXform {
     }
 }
 
-/// Computes the 4-tier Max Payne 3 Shootdodge/Prone rigid transforms `(tier0..=tier3)` plus the
-/// effective upper-body aim delta angle (rad):
-/// - Tier 0: Pelvis & Legs (lay-down + smooth belly/side/supine roll-over + ground drop).
-/// - Tier 1: Lower/Mid Spine (`SKEL_Spine1..2`, pivoted at `p_spine1`, 25% of `Q_aim_delta`).
-/// - Tier 2: Upper Chest (`SKEL_Spine3`, pivoted at `p_spine3`, +30% -> 55% of `Q_aim_delta`).
-/// - Tier 3: Sternum + Neck + Head + Both Clavicles/Arms/Hands + `PH_R_Hand`/Weapon
-///   (pivoted at `p_spine4`, +45% -> 100% of `Q_aim_delta`, preserving two-handed grip distance
-///   and aiming the weapon directly along `aim_local`).
-pub fn compute_shootdodge_tier_xforms(
+/// Render-FPS smoothed terrain-grounding & low-crawl leg articulation parameters (`v0.1.20`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ProneGrounding {
+    /// `[0.0, 1.0]` weight of grounded prone contact (`0.0` airborne/stand-up, `1.0` grounded prone).
+    pub ground_w: f32,
+    /// Live terrain height delta added to `sample.drop_z` (object-space m, scaled by `ground_w`).
+    pub drop_adj_z: f32,
+    /// Longitudinal terrain slope pitch (rad): `+` = uphill toward head, `-` = downhill toward head.
+    pub slope_pitch_rad: f32,
+    /// Lateral cross-slope roll (rad): `+` = left side higher than right side.
+    pub slope_roll_rad: f32,
+    /// Signed crawl stride phase in `[-1.0, 1.0]` (`+` = left knee splay, `-` = right knee splay).
+    pub crawl_stride: f32,
+}
+
+/// Returns `[0.0, 1.0]` indicating how side-lying (`1.0`) vs belly-down/supine (`0.0`) the
+/// prone body currently is for a given dive `axis_local` and `body_roll_rad`.
+pub fn prone_side_lying_factor(axis_local: [f32; 3], body_roll_rad: f32) -> f32 {
+    let q_flat = quat_from_axis_angle(axis_local, FRAC_PI_2);
+    let spine_dir = quat_rotate_vec3(q_flat, [0.0, 0.0, 1.0]);
+    let roll = if body_roll_rad.is_finite() {
+        wrap_pi(body_roll_rad)
+    } else {
+        0.0
+    };
+    let q_roll = quat_from_axis_angle(spine_dir, roll);
+    let q_body = quat_normalize(quat_mul(q_roll, q_flat));
+    let chest = quat_rotate_vec3(q_body, [0.0, 1.0, 0.0]);
+    (1.0 - chest[2].abs()).clamp(0.0, 1.0)
+}
+
+/// Computes the 4-tier Max Payne 3 Shootdodge/Prone rigid transforms `(tier0..=tier3)`, the
+/// effective upper-body aim delta angle (rad), and the live belly-down factor (`[0.0, 1.0]`),
+/// incorporating live terrain grounding (`drop_adj_z`, `slope_pitch_rad`, `slope_roll_rad`) and
+/// pelvis-anchored vertical placement so the prone body hugs flat pavement, curbs, stairs, and
+/// hills snugly with zero hover gap and zero animation bobbing.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_shootdodge_tier_xforms_grounded(
     axis_local: [f32; 3],
     sample: RigidPoseSample,
     body_roll_rad: f32,
     crawl_sway_rad: f32,
     aim_local: [f32; 3],
+    grounding: ProneGrounding,
+    p_pelvis_raw: [f32; 3],
     p_spine1_raw: [f32; 3],
     p_spine3_raw: [f32; 3],
     p_spine4_raw: [f32; 3],
-) -> ([RigidXform; 4], f32) {
+) -> ([RigidXform; 4], f32, f32) {
     let pose_w = smootherstep((sample.angle_rad.abs() / POSE_FULL_ANGLE_RAD).clamp(0.0, 1.0));
-    let q_lay = quat_from_axis_angle(axis_local, sample.angle_rad);
-
-    // Smooth body roll-over around the live tilted spine axis `Q_lay * (0, 0, 1)`.
-    let spine_dir = quat_rotate_vec3(q_lay, [0.0, 0.0, 1.0]);
-    let eff_roll = if body_roll_rad.is_finite() {
-        wrap_pi(body_roll_rad) * pose_w
+    let gw = if grounding.ground_w.is_finite() {
+        grounding.ground_w.clamp(0.0, 1.0)
     } else {
         0.0
     };
+    let gw_eff = gw * pose_w;
+    let slope_pitch = if grounding.slope_pitch_rad.is_finite() {
+        grounding
+            .slope_pitch_rad
+            .clamp(-PRONE_MAX_SLOPE_PITCH_RAD, PRONE_MAX_SLOPE_PITCH_RAD)
+    } else {
+        0.0
+    };
+    let slope_roll = if grounding.slope_roll_rad.is_finite() {
+        grounding
+            .slope_roll_rad
+            .clamp(-PRONE_MAX_SLOPE_ROLL_RAD, PRONE_MAX_SLOPE_ROLL_RAD)
+    } else {
+        0.0
+    };
+    let drop_adj = if grounding.drop_adj_z.is_finite() {
+        grounding
+            .drop_adj_z
+            .clamp(PRONE_DROP_ADJ_MIN, PRONE_DROP_ADJ_MAX)
+    } else {
+        0.0
+    };
+
+    // Align the prone spine pitch to the terrain slope: `+slope_pitch` (uphill toward head)
+    // reduces lay-down angle from 90 deg so the head climbs the hill and feet stay planted below;
+    // `-slope_pitch` (downhill) increases lay-down angle past 90 deg so the chest hugs the decline.
+    let eff_angle = sample.angle_rad - slope_pitch * gw_eff;
+    let eff_drop = sample.drop_z + drop_adj * gw_eff;
+    let q_lay = quat_from_axis_angle(axis_local, eff_angle);
+
+    // Smooth body roll-over + cross-slope lateral alignment around the live tilted spine axis.
+    let spine_dir = quat_rotate_vec3(q_lay, [0.0, 0.0, 1.0]);
+    let eff_roll = (if body_roll_rad.is_finite() {
+        wrap_pi(body_roll_rad)
+    } else {
+        0.0
+    }) * pose_w
+        + slope_roll * gw_eff;
     let q_roll = if eff_roll.abs() > 1e-4 {
         quat_from_axis_angle(spine_dir, eff_roll)
     } else {
@@ -660,24 +755,35 @@ pub fn compute_shootdodge_tier_xforms(
     };
 
     let q_body = quat_normalize(quat_mul(q_sway, quat_mul(q_roll, q_lay)));
-    let pivot = [0.0f32, 0.0f32, ROLL_PIVOT_Z];
+    // Pivot around the live pelvis bone so underlying aim/walk forward lean or hip bob never
+    // lifts the prone torso off the pavement, while remaining exact identity when `gw_eff == 0`.
+    let pivot = if p_pelvis_raw[0].is_finite()
+        && p_pelvis_raw[1].is_finite()
+        && p_pelvis_raw[2].is_finite()
+    {
+        p_pelvis_raw
+    } else {
+        [0.0f32, 0.0f32, ROLL_PIVOT_Z]
+    };
+    let target_pel_z = pivot[2] + (ROLL_PIVOT_Z - pivot[2]) * gw_eff + eff_drop;
     let r_piv = quat_rotate_vec3(q_body, pivot);
     let t0 = RigidXform {
         q: q_body,
         t: [
             pivot[0] - r_piv[0],
             pivot[1] - r_piv[1],
-            pivot[2] + sample.drop_z - r_piv[2],
+            target_pel_z - r_piv[2],
         ],
     };
 
     // Standing aim forward `(0, +1, 0)` after `q_body` -> rotate smoothly onto live 3D `aim_local`.
     let cur_fwd = quat_rotate_vec3(q_body, [0.0, 1.0, 0.0]);
+    let belly_factor = (-cur_fwd[2]).clamp(0.0, 1.0);
     let aim_unit = vec3_normalize(aim_local, [0.0, 1.0, 0.0]);
     let (aim_axis, raw_delta) = shortest_arc_axis_angle(cur_fwd, aim_unit, AIM_MAX_DELTA_RAD);
     let aim_delta = raw_delta * pose_w;
     if aim_delta <= 1e-4 {
-        return ([t0, t0, t0, t0], 0.0);
+        return ([t0, t0, t0, t0], 0.0, belly_factor);
     }
 
     let q1 = quat_from_axis_angle(aim_axis, aim_delta * TIER1_WEIGHT);
@@ -693,7 +799,167 @@ pub fn compute_shootdodge_tier_xforms(
     let p3 = t2.apply_point(p_spine4_raw);
     let t3 = t2.compose_pivot_rot(q3, p3);
 
-    ([t0, t1, t2, t3], aim_delta)
+    ([t0, t1, t2, t3], aim_delta, belly_factor)
+}
+
+/// Computes the 4-tier Max Payne 3 Shootdodge/Prone rigid transforms `(tier0..=tier3)` plus the
+/// effective upper-body aim delta angle (rad):
+/// - Tier 0: Pelvis & Legs (lay-down + smooth belly/side/supine roll-over + ground drop).
+/// - Tier 1: Lower/Mid Spine (`SKEL_Spine1..2`, pivoted at `p_spine1`, 25% of `Q_aim_delta`).
+/// - Tier 2: Upper Chest (`SKEL_Spine3`, pivoted at `p_spine3`, +30% -> 55% of `Q_aim_delta`).
+/// - Tier 3: Sternum + Neck + Head + Both Clavicles/Arms/Hands + `PH_R_Hand`/Weapon
+///   (pivoted at `p_spine4`, +45% -> 100% of `Q_aim_delta`, preserving two-handed grip distance
+///   and aiming the weapon directly along `aim_local`).
+#[cfg(test)]
+pub fn compute_shootdodge_tier_xforms(
+    axis_local: [f32; 3],
+    sample: RigidPoseSample,
+    body_roll_rad: f32,
+    crawl_sway_rad: f32,
+    aim_local: [f32; 3],
+    p_spine1_raw: [f32; 3],
+    p_spine3_raw: [f32; 3],
+    p_spine4_raw: [f32; 3],
+) -> ([RigidXform; 4], f32) {
+    let (xfs, delta, _) = compute_shootdodge_tier_xforms_grounded(
+        axis_local,
+        sample,
+        body_roll_rad,
+        crawl_sway_rad,
+        aim_local,
+        ProneGrounding::default(),
+        [0.0, 0.0, ROLL_PIVOT_Z],
+        p_spine1_raw,
+        p_spine3_raw,
+        p_spine4_raw,
+    );
+    (xfs, delta)
+}
+
+/// Computes standing-space grounded leg transforms `(thigh_local, calf_local)` before `t0`:
+/// - Airborne (`ground_w == 0`): keeps thigh aligned with `t0` and applies gentle athletic knee bend.
+/// - Grounded prone / crawl (`ground_w > 0`): neutralizes GTA VI's underlying standing aim-walk
+///   thigh & calf strides back onto `[0, 0, -1]` (eliminating mid-air vertical leg kicking when
+///   crawling!), lowers knees flush onto the terrain plane (and completely flat when supine so
+///   calves never clip through the floor), and adds a subtle horizontal ground-parallel hip splay
+///   when crawling belly-down.
+/// Strictly preserves femur & tibia bone lengths and hip/knee joint continuity (`< 1e-5 m`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_leg_local_xforms(
+    p_thigh: [f32; 3],
+    p_calf: [f32; 3],
+    p_foot: Option<[f32; 3]>,
+    is_left: bool,
+    pose_w: f32,
+    ground_w: f32,
+    belly_factor: f32,
+    crawl_stride: f32,
+) -> (RigidXform, RigidXform) {
+    let pw = if pose_w.is_finite() {
+        pose_w.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let gw = if ground_w.is_finite() {
+        ground_w.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bf = if belly_factor.is_finite() {
+        belly_factor.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let stride = if crawl_stride.is_finite() {
+        crawl_stride.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let gw_eff = gw * pw;
+
+    let leg_phase = if is_left {
+        stride.max(0.0)
+    } else {
+        (-stride).max(0.0)
+    };
+    let splay_axis = if is_left {
+        [0.0f32, 1.0, 0.0]
+    } else {
+        [0.0f32, -1.0, 0.0]
+    };
+
+    // 1. Thigh: neutralize standing walk stride to `[0, 0, -1]` + subtle ground-parallel crawl splay.
+    let l_thigh = if gw_eff > 1e-4 {
+        let v_thigh = vec3_normalize(
+            [
+                p_calf[0] - p_thigh[0],
+                p_calf[1] - p_thigh[1],
+                p_calf[2] - p_thigh[2],
+            ],
+            [0.0, 0.0, -1.0],
+        );
+        let (ax_t, ang_t) = shortest_arc_axis_angle(v_thigh, [0.0, 0.0, -1.0], 1.15);
+        let q_neutral = if ang_t * gw_eff > 1e-4 {
+            quat_from_axis_angle(ax_t, ang_t * gw_eff)
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
+        let splay_ang = PRONE_CRAWL_HIP_SPLAY_RAD * leg_phase * bf * gw_eff;
+        let q_splay = if splay_ang > 1e-4 {
+            quat_from_axis_angle(splay_axis, splay_ang)
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        };
+        let q_total = quat_normalize(quat_mul(q_splay, q_neutral));
+        RigidXform::IDENTITY.compose_pivot_rot(q_total, p_thigh)
+    } else {
+        RigidXform::IDENTITY
+    };
+
+    // 2. Calf/Foot: neutralize walking knee bend + counter-splay back inline behind hip, then add
+    //    airborne athletic flex (when airborne) or subtle ground-hugging rest/crawl flex (belly-down).
+    let p_calf_1 = l_thigh.apply_point(p_calf);
+    let q_calf_neutral = if gw_eff > 1e-4 {
+        if let Some(pf) = p_foot {
+            let p_foot_1 = l_thigh.apply_point(pf);
+            let v_calf = vec3_normalize(
+                [
+                    p_foot_1[0] - p_calf_1[0],
+                    p_foot_1[1] - p_calf_1[1],
+                    p_foot_1[2] - p_calf_1[2],
+                ],
+                [0.0, 0.0, -1.0],
+            );
+            let (ax_c, ang_c) = shortest_arc_axis_angle(v_calf, [0.0, 0.0, -1.0], 1.40);
+            if ang_c * gw_eff > 1e-4 {
+                quat_from_axis_angle(ax_c, ang_c * gw_eff)
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        } else {
+            let counter_splay = -PRONE_CRAWL_HIP_SPLAY_RAD * leg_phase * bf * gw_eff;
+            if counter_splay.abs() > 1e-4 {
+                quat_from_axis_angle(splay_axis, counter_splay)
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        }
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    };
+
+    let air_knee = SHOOTDODGE_KNEE_FLEX_RAD * (1.0 - gw);
+    let ground_knee = (PRONE_REST_KNEE_FLEX_RAD + PRONE_CRAWL_KNEE_FLEX_RAD * leg_phase) * bf * gw;
+    let knee_ang = (air_knee + ground_knee) * pw;
+    let q_knee = if knee_ang > 1e-4 {
+        quat_from_axis_angle([-1.0, 0.0, 0.0], knee_ang)
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    };
+    let q_calf_total = quat_normalize(quat_mul(q_knee, q_calf_neutral));
+    let l_calf = l_thigh.compose_pivot_rot(q_calf_total, p_calf_1);
+
+    (l_thigh, l_calf)
 }
 
 /// Computes the 8-tier athletic tucked Combat Roll rigid transforms (`tier 0..=7`) from a live
@@ -854,10 +1120,21 @@ pub unsafe fn apply_tucked_roll_pose_to_buffer(
     true
 }
 
-/// Applies the 4-tier Shootdodge / 360-deg Prone upper-body & weapon aim pose to `m_Object[0..active]`
-/// with optional gentle athletic knee flexion on `L_Calf`/`R_Calf` tiers (`5` and `7`).
+/// Optional leg & pelvis bone slots passed to [`apply_shootdodge_aim_pose_grounded_to_buffer`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GroundedPoseSlots {
+    pub pelvis: Option<usize>,
+    pub l_thigh: Option<usize>,
+    pub l_calf: Option<usize>,
+    pub l_foot: Option<usize>,
+    pub r_thigh: Option<usize>,
+    pub r_calf: Option<usize>,
+    pub r_foot: Option<usize>,
+}
+
+/// Applies the terrain-grounded 8-tier Shootdodge / 360-deg Prone & Crawl pose to `m_Object[0..active]`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn apply_shootdodge_aim_pose_with_legs_to_buffer(
+pub unsafe fn apply_shootdodge_aim_pose_grounded_to_buffer(
     buf: usize,
     active: usize,
     axis_local: [f32; 3],
@@ -865,11 +1142,12 @@ pub unsafe fn apply_shootdodge_aim_pose_with_legs_to_buffer(
     body_roll_rad: f32,
     crawl_sway_rad: f32,
     aim_local: [f32; 3],
+    grounding: ProneGrounding,
     tiers: &[u8],
     spine1_slot: usize,
     spine3_slot: usize,
     spine4_slot: usize,
-    leg_calf_slots: Option<(usize, usize)>,
+    slots: GroundedPoseSlots,
 ) -> (bool, f32) {
     if buf == 0
         || active == 0
@@ -889,47 +1167,100 @@ pub unsafe fn apply_shootdodge_aim_pose_with_legs_to_buffer(
     }
 
     let obj_base = buf + (active + 1) * nm::TRANSFORM_V_SIZE;
-    let p1_raw = unsafe { rd::<TransformV>(obj_base + spine1_slot * nm::TRANSFORM_V_SIZE) }.trans;
-    let p3_raw = unsafe { rd::<TransformV>(obj_base + spine3_slot * nm::TRANSFORM_V_SIZE) }.trans;
-    let p4_raw = unsafe { rd::<TransformV>(obj_base + spine4_slot * nm::TRANSFORM_V_SIZE) }.trans;
-    if !p1_raw[0].is_finite() || !p3_raw[0].is_finite() || !p4_raw[0].is_finite() {
+    let rd_pos = |slot: usize| -> Option<[f32; 3]> {
+        if slot >= active {
+            return None;
+        }
+        let p = unsafe { rd::<TransformV>(obj_base + slot * nm::TRANSFORM_V_SIZE) }.trans;
+        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+            Some([p[0], p[1], p[2]])
+        } else {
+            None
+        }
+    };
+    let (Some(p1_raw), Some(p3_raw), Some(p4_raw)) = (
+        rd_pos(spine1_slot),
+        rd_pos(spine3_slot),
+        rd_pos(spine4_slot),
+    ) else {
         return (false, 0.0);
-    }
+    };
+    let p_pel_raw = slots
+        .pelvis
+        .and_then(rd_pos)
+        .unwrap_or([0.0, 0.0, ROLL_PIVOT_Z]);
 
-    let (xforms4, aim_delta) = compute_shootdodge_tier_xforms(
+    let (xforms4, aim_delta, belly_factor) = compute_shootdodge_tier_xforms_grounded(
         axis_local,
         sample,
         body_roll_rad,
         crawl_sway_rad,
         aim_local,
-        [p1_raw[0], p1_raw[1], p1_raw[2]],
-        [p3_raw[0], p3_raw[1], p3_raw[2]],
-        [p4_raw[0], p4_raw[1], p4_raw[2]],
+        grounding,
+        p_pel_raw,
+        p1_raw,
+        p3_raw,
+        p4_raw,
     );
 
-    // Build 8-tier table: tiers 0..=3 match `xforms4`; thighs (4, 6) ride cleanly with `t0`;
-    // calves/feet (5, 7) receive a gentle anatomical knee flex (`~18 deg * pose_w`) when available.
+    // Build 8-tier table: tiers 0..=3 match `xforms4`; legs (4..=7) neutralize walking strides
+    // onto the terrain plane while grounded, apply ground-parallel low-crawl splay when crawling
+    // belly-down, and keep gentle athletic knee flex while airborne.
     let mut xforms8 = [
         xforms4[0], xforms4[1], xforms4[2], xforms4[3],
         xforms4[0], xforms4[0], xforms4[0], xforms4[0],
     ];
-    if let Some((lc, rc)) = leg_calf_slots {
-        if lc < active && rc < active {
-            let pose_w = smootherstep((sample.angle_rad.abs() / POSE_FULL_ANGLE_RAD).clamp(0.0, 1.0));
-            let knee_ang = SHOOTDODGE_KNEE_FLEX_RAD * pose_w;
-            if knee_ang > 1e-4 {
-                let plc = unsafe { rd::<TransformV>(obj_base + lc * nm::TRANSFORM_V_SIZE) }.trans;
-                let prc = unsafe { rd::<TransformV>(obj_base + rc * nm::TRANSFORM_V_SIZE) }.trans;
-                if plc[0].is_finite() && prc[0].is_finite() {
-                    let q_knee = quat_from_axis_angle([-1.0, 0.0, 0.0], knee_ang);
-                    let l_local = RigidXform::IDENTITY
-                        .compose_pivot_rot(q_knee, [plc[0], plc[1], plc[2]]);
-                    let r_local = RigidXform::IDENTITY
-                        .compose_pivot_rot(q_knee, [prc[0], prc[1], prc[2]]);
-                    xforms8[5] = xforms4[0].compose(l_local);
-                    xforms8[7] = xforms4[0].compose(r_local);
-                }
-            }
+    let pose_w = smootherstep((sample.angle_rad.abs() / POSE_FULL_ANGLE_RAD).clamp(0.0, 1.0));
+    if let (Some(plt), Some(plc)) = (slots.l_thigh.and_then(rd_pos), slots.l_calf.and_then(rd_pos))
+    {
+        let plf = slots.l_foot.and_then(rd_pos);
+        let (lt_loc, lc_loc) = compute_leg_local_xforms(
+            plt,
+            plc,
+            plf,
+            true,
+            pose_w,
+            grounding.ground_w,
+            belly_factor,
+            grounding.crawl_stride,
+        );
+        xforms8[4] = xforms4[0].compose(lt_loc);
+        xforms8[5] = xforms4[0].compose(lc_loc);
+    } else if let Some(plc) = slots.l_calf.and_then(rd_pos) {
+        let gw = grounding.ground_w.clamp(0.0, 1.0);
+        let knee_ang = (SHOOTDODGE_KNEE_FLEX_RAD * (1.0 - gw)
+            + PRONE_REST_KNEE_FLEX_RAD * belly_factor * gw)
+            * pose_w;
+        if knee_ang > 1e-4 {
+            let q_knee = quat_from_axis_angle([-1.0, 0.0, 0.0], knee_ang);
+            let l_local = RigidXform::IDENTITY.compose_pivot_rot(q_knee, plc);
+            xforms8[5] = xforms4[0].compose(l_local);
+        }
+    }
+    if let (Some(prt), Some(prc)) = (slots.r_thigh.and_then(rd_pos), slots.r_calf.and_then(rd_pos))
+    {
+        let prf = slots.r_foot.and_then(rd_pos);
+        let (rt_loc, rc_loc) = compute_leg_local_xforms(
+            prt,
+            prc,
+            prf,
+            false,
+            pose_w,
+            grounding.ground_w,
+            belly_factor,
+            grounding.crawl_stride,
+        );
+        xforms8[6] = xforms4[0].compose(rt_loc);
+        xforms8[7] = xforms4[0].compose(rc_loc);
+    } else if let Some(prc) = slots.r_calf.and_then(rd_pos) {
+        let gw = grounding.ground_w.clamp(0.0, 1.0);
+        let knee_ang = (SHOOTDODGE_KNEE_FLEX_RAD * (1.0 - gw)
+            + PRONE_REST_KNEE_FLEX_RAD * belly_factor * gw)
+            * pose_w;
+        if knee_ang > 1e-4 {
+            let q_knee = quat_from_axis_angle([-1.0, 0.0, 0.0], knee_ang);
+            let r_local = RigidXform::IDENTITY.compose_pivot_rot(q_knee, prc);
+            xforms8[7] = xforms4[0].compose(r_local);
         }
     }
 
@@ -953,6 +1284,48 @@ pub unsafe fn apply_shootdodge_aim_pose_with_legs_to_buffer(
     }
 
     (true, aim_delta)
+}
+
+/// Applies the 4-tier Shootdodge / 360-deg Prone upper-body & weapon aim pose to `m_Object[0..active]`
+/// with optional gentle athletic knee flexion on `L_Calf`/`R_Calf` tiers (`5` and `7`).
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+pub unsafe fn apply_shootdodge_aim_pose_with_legs_to_buffer(
+    buf: usize,
+    active: usize,
+    axis_local: [f32; 3],
+    sample: RigidPoseSample,
+    body_roll_rad: f32,
+    crawl_sway_rad: f32,
+    aim_local: [f32; 3],
+    tiers: &[u8],
+    spine1_slot: usize,
+    spine3_slot: usize,
+    spine4_slot: usize,
+    leg_calf_slots: Option<(usize, usize)>,
+) -> (bool, f32) {
+    let slots = GroundedPoseSlots {
+        l_calf: leg_calf_slots.map(|(l, _)| l),
+        r_calf: leg_calf_slots.map(|(_, r)| r),
+        ..GroundedPoseSlots::default()
+    };
+    unsafe {
+        apply_shootdodge_aim_pose_grounded_to_buffer(
+            buf,
+            active,
+            axis_local,
+            sample,
+            body_roll_rad,
+            crawl_sway_rad,
+            aim_local,
+            ProneGrounding::default(),
+            tiers,
+            spine1_slot,
+            spine3_slot,
+            spine4_slot,
+            slots,
+        )
+    }
 }
 
 /// Applies the 4-tier Shootdodge / 360-deg Prone upper-body & weapon aim pose to `m_Object[0..active]`
@@ -1040,6 +1413,7 @@ fn refresh_upper_body_cache(skel: usize) {
         return;
     }
 
+    let pelvis_idx = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_PELVIS).unwrap_or(-1);
     let ph_r_idx = native_mesh::skeleton_bone_index(skel, BONE_PH_R_HAND).unwrap_or(-1);
     let ph_l_idx = native_mesh::skeleton_bone_index(skel, BONE_PH_L_HAND).unwrap_or(-1);
     let ik_r_idx = native_mesh::skeleton_bone_index(skel, BONE_IK_R_HAND).unwrap_or(-1);
@@ -1047,8 +1421,10 @@ fn refresh_upper_body_cache(skel: usize) {
     let ik_head_idx = native_mesh::skeleton_bone_index(skel, BONE_IK_HEAD).unwrap_or(-1);
     let l_thigh_idx = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_L_THIGH).unwrap_or(-1);
     let l_calf_idx = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_L_CALF).unwrap_or(-1);
+    let l_foot_idx = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_L_FOOT).unwrap_or(-1);
     let r_thigh_idx = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_R_THIGH).unwrap_or(-1);
     let r_calf_idx = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_R_CALF).unwrap_or(-1);
+    let r_foot_idx = native_mesh::skeleton_bone_index(skel, skel_bones::SKEL_R_FOOT).unwrap_or(-1);
 
     let b2s_base = buf + (2 * active + 1) * nm::TRANSFORM_V_SIZE;
     let map_slot = |bone_idx: i32| -> u16 {
@@ -1069,10 +1445,13 @@ fn refresh_upper_body_cache(skel: usize) {
     if s1 == INVALID_SLOT || s3 == INVALID_SLOT || s4 == INVALID_SLOT {
         return;
     }
+    let pel = map_slot(pelvis_idx);
     let lt = map_slot(l_thigh_idx);
     let lc = map_slot(l_calf_idx);
+    let lf = map_slot(l_foot_idx);
     let rt = map_slot(r_thigh_idx);
     let rc = map_slot(r_calf_idx);
+    let rf = map_slot(r_foot_idx);
 
     // Invalidate while populating.
     UPPER_CACHE_SKEL.store(0, Ordering::Release);
@@ -1160,13 +1539,16 @@ fn refresh_upper_body_cache(skel: usize) {
         }
     }
 
+    PELVIS_SLOT.store(pel, Ordering::Relaxed);
     SPINE1_SLOT.store(s1, Ordering::Relaxed);
     SPINE3_SLOT.store(s3, Ordering::Relaxed);
     SPINE4_SLOT.store(s4, Ordering::Relaxed);
     L_THIGH_SLOT.store(lt, Ordering::Relaxed);
     L_CALF_SLOT.store(lc, Ordering::Relaxed);
+    L_FOOT_SLOT.store(lf, Ordering::Relaxed);
     R_THIGH_SLOT.store(rt, Ordering::Relaxed);
     R_CALF_SLOT.store(rc, Ordering::Relaxed);
+    R_FOOT_SLOT.store(rf, Ordering::Relaxed);
     let packed = (c1.min(255))
         | ((c2.min(255)) << 8)
         | ((c3.min(1023)) << 16)
@@ -1632,11 +2014,11 @@ fn current_live_sample(mode: u8, now_ms: u64) -> Option<(RigidPoseSample, f32)> 
     }
 }
 
-/// Advances full-FPS critically-damped exponential smoothing of `aim_local`, `body_roll`, and
-/// `crawl_sway` at most once per unique millisecond so multi-pass `crSkeleton_UpdateObjects` calls
-/// on the same frame share identical smoothed bone matrices (zero render-vs-shadow drift).
+/// Advances full-FPS critically-damped exponential smoothing of `aim_local`, `body_roll`,
+/// `crawl_sway`, and terrain-grounding state at most once per unique millisecond so multi-pass
+/// `crSkeleton_UpdateObjects` calls on the same frame share identical bone matrices.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-fn advance_render_fps_smoothing(now_ms: u64) -> ([f32; 3], f32, f32) {
+fn advance_render_fps_smoothing(now_ms: u64) -> ([f32; 3], f32, f32, ProneGrounding) {
     let prev_ms = LAST_SMOOTH_MS.load(Ordering::Relaxed);
     let mut cur_aim = [
         f32::from_bits(AIM_DIR_LOCAL_BITS[0].load(Ordering::Relaxed)),
@@ -1645,6 +2027,11 @@ fn advance_render_fps_smoothing(now_ms: u64) -> ([f32; 3], f32, f32) {
     ];
     let mut cur_roll = f32::from_bits(BODY_ROLL_RAD_BITS.load(Ordering::Relaxed));
     let mut cur_sway = f32::from_bits(CRAWL_SWAY_BITS.load(Ordering::Relaxed));
+    let mut cur_gw = f32::from_bits(PRONE_GROUND_W_CUR_BITS.load(Ordering::Relaxed));
+    let mut cur_drop_adj = f32::from_bits(GROUND_DROP_ADJ_CUR_BITS.load(Ordering::Relaxed));
+    let mut cur_pitch = f32::from_bits(SLOPE_PITCH_CUR_BITS.load(Ordering::Relaxed));
+    let mut cur_sroll = f32::from_bits(SLOPE_ROLL_CUR_BITS.load(Ordering::Relaxed));
+    let mut cur_stride = f32::from_bits(CRAWL_STRIDE_CUR_BITS.load(Ordering::Relaxed));
 
     if prev_ms == 0 || now_ms > prev_ms {
         let swapped = LAST_SMOOTH_MS.compare_exchange(
@@ -1662,23 +2049,56 @@ fn advance_render_fps_smoothing(now_ms: u64) -> ([f32; 3], f32, f32) {
             ];
             let target_roll = f32::from_bits(BODY_ROLL_TARGET_BITS.load(Ordering::Relaxed));
             let target_sway = f32::from_bits(CRAWL_SWAY_TARGET_BITS.load(Ordering::Relaxed));
+            let target_gw = f32::from_bits(PRONE_GROUND_W_TARGET_BITS.load(Ordering::Relaxed));
+            let target_drop_adj = f32::from_bits(GROUND_DROP_ADJ_TARGET_BITS.load(Ordering::Relaxed));
+            let target_pitch = f32::from_bits(SLOPE_PITCH_TARGET_BITS.load(Ordering::Relaxed));
+            let target_sroll = f32::from_bits(SLOPE_ROLL_TARGET_BITS.load(Ordering::Relaxed));
+            let target_stride = f32::from_bits(CRAWL_STRIDE_TARGET_BITS.load(Ordering::Relaxed));
 
             let a_aim = exp_smooth_alpha(AIM_SMOOTH_RATE_S, dt_s);
             let a_roll = exp_smooth_alpha(BODY_ROLL_SMOOTH_RATE_S, dt_s);
             let a_sway = exp_smooth_alpha(CRAWL_SWAY_SMOOTH_RATE_S, dt_s);
+            let a_gw = exp_smooth_alpha(GROUND_W_SMOOTH_RATE_S, dt_s);
+            let a_drop = exp_smooth_alpha(GROUND_DROP_SMOOTH_RATE_S, dt_s);
+            let a_slope = exp_smooth_alpha(SLOPE_SMOOTH_RATE_S, dt_s);
+            let a_stride = exp_smooth_alpha(CRAWL_STRIDE_SMOOTH_RATE_S, dt_s);
 
             cur_aim = smooth_vec3_dir(cur_aim, target_aim, a_aim);
             cur_roll = smooth_angle_exp(cur_roll, target_roll, a_roll);
             cur_sway += (target_sway - cur_sway) * a_sway;
+            cur_gw = (cur_gw + (target_gw - cur_gw) * a_gw).clamp(0.0, 1.0);
+            cur_drop_adj = (cur_drop_adj + (target_drop_adj - cur_drop_adj) * a_drop)
+                .clamp(PRONE_DROP_ADJ_MIN, PRONE_DROP_ADJ_MAX);
+            cur_pitch = (cur_pitch + (target_pitch - cur_pitch) * a_slope)
+                .clamp(-PRONE_MAX_SLOPE_PITCH_RAD, PRONE_MAX_SLOPE_PITCH_RAD);
+            cur_sroll = (cur_sroll + (target_sroll - cur_sroll) * a_slope)
+                .clamp(-PRONE_MAX_SLOPE_ROLL_RAD, PRONE_MAX_SLOPE_ROLL_RAD);
+            cur_stride = (cur_stride + (target_stride - cur_stride) * a_stride).clamp(-1.0, 1.0);
 
             for i in 0..3 {
                 AIM_DIR_LOCAL_BITS[i].store(cur_aim[i].to_bits(), Ordering::Relaxed);
             }
             BODY_ROLL_RAD_BITS.store(cur_roll.to_bits(), Ordering::Relaxed);
             CRAWL_SWAY_BITS.store(cur_sway.to_bits(), Ordering::Relaxed);
+            PRONE_GROUND_W_CUR_BITS.store(cur_gw.to_bits(), Ordering::Relaxed);
+            GROUND_DROP_ADJ_CUR_BITS.store(cur_drop_adj.to_bits(), Ordering::Relaxed);
+            SLOPE_PITCH_CUR_BITS.store(cur_pitch.to_bits(), Ordering::Relaxed);
+            SLOPE_ROLL_CUR_BITS.store(cur_sroll.to_bits(), Ordering::Relaxed);
+            CRAWL_STRIDE_CUR_BITS.store(cur_stride.to_bits(), Ordering::Relaxed);
         }
     }
-    (cur_aim, cur_roll, cur_sway)
+    (
+        cur_aim,
+        cur_roll,
+        cur_sway,
+        ProneGrounding {
+            ground_w: cur_gw,
+            drop_adj_z: cur_drop_adj,
+            slope_pitch_rad: cur_pitch,
+            slope_roll_rad: cur_sroll,
+            crawl_stride: cur_stride,
+        },
+    )
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -1719,26 +2139,44 @@ extern "C" fn skel_update_hook(skel: usize, a2: usize, a3: usize, a4: usize) -> 
         let active = active_raw as usize;
         let cache_ok = UPPER_CACHE_SKEL.load(Ordering::Acquire) == skel
             && UPPER_CACHE_ACTIVE.load(Ordering::Relaxed) as usize == active;
+        let pel = PELVIS_SLOT.load(Ordering::Relaxed) as usize;
         let s1 = SPINE1_SLOT.load(Ordering::Relaxed) as usize;
         let s3 = SPINE3_SLOT.load(Ordering::Relaxed) as usize;
         let s4 = SPINE4_SLOT.load(Ordering::Relaxed) as usize;
         let lt = L_THIGH_SLOT.load(Ordering::Relaxed) as usize;
         let lc = L_CALF_SLOT.load(Ordering::Relaxed) as usize;
+        let lf = L_FOOT_SLOT.load(Ordering::Relaxed) as usize;
         let rt = R_THIGH_SLOT.load(Ordering::Relaxed) as usize;
         let rc = R_CALF_SLOT.load(Ordering::Relaxed) as usize;
+        let rf = R_FOOT_SLOT.load(Ordering::Relaxed) as usize;
 
         let applied = if mode == MODE_SHOOTDODGE_POSE {
-            let (aim_local, body_roll, sway) = advance_render_fps_smoothing(now_ms);
+            let (aim_local, body_roll, sway, grounding) = advance_render_fps_smoothing(now_ms);
+            if grounding.ground_w > 0.1 {
+                let eff_drop = sample.drop_z + grounding.drop_adj_z * grounding.ground_w;
+                GROUNDING_LAST_DROP_BITS.store(eff_drop.to_bits(), Ordering::Relaxed);
+                let sdeg = grounding.slope_pitch_rad.abs() * (180.0 / PI);
+                let prev_s = f32::from_bits(GROUNDING_MAX_SLOPE_DEG_BITS.load(Ordering::Relaxed));
+                if sdeg > prev_s {
+                    GROUNDING_MAX_SLOPE_DEG_BITS.store(sdeg.to_bits(), Ordering::Relaxed);
+                }
+            }
             if cache_ok && s1 < active && s3 < active && s4 < active {
                 // SAFETY: `TIER_MASK` is immutable while `UPPER_CACHE_SKEL == skel` (`Release`/`Acquire`).
                 let tiers = core::slice::from_raw_parts(TIER_MASK.as_ptr() as *const u8, active);
-                let legs = if lc < active && rc < active {
-                    Some((lc, rc))
-                } else {
-                    None
+                let opt = |s: usize| (s < active).then_some(s);
+                let slots = GroundedPoseSlots {
+                    pelvis: opt(pel),
+                    l_thigh: opt(lt),
+                    l_calf: opt(lc),
+                    l_foot: opt(lf),
+                    r_thigh: opt(rt),
+                    r_calf: opt(rc),
+                    r_foot: opt(rf),
                 };
-                let (ok, aim_delta) = apply_shootdodge_aim_pose_with_legs_to_buffer(
-                    buf, active, axis, sample, body_roll, sway, aim_local, tiers, s1, s3, s4, legs,
+                let (ok, aim_delta) = apply_shootdodge_aim_pose_grounded_to_buffer(
+                    buf, active, axis, sample, body_roll, sway, aim_local, grounding, tiers, s1, s3,
+                    s4, slots,
                 );
                 if ok && aim_delta > 1e-3 {
                     AIM_APPLIED_FRAMES.fetch_add(1, Ordering::Relaxed);
@@ -1750,7 +2188,12 @@ extern "C" fn skel_update_hook(skel: usize, a2: usize, a3: usize, a4: usize) -> 
                 }
                 ok
             } else {
-                apply_rigid_pose_to_buffer_with_sway(buf, active, axis, sample, sway)
+                let gw = grounding.ground_w.clamp(0.0, 1.0);
+                let adj_sample = RigidPoseSample {
+                    angle_rad: sample.angle_rad - grounding.slope_pitch_rad * gw,
+                    drop_z: sample.drop_z + grounding.drop_adj_z * gw,
+                };
+                apply_rigid_pose_to_buffer_with_sway(buf, active, axis, adj_sample, sway)
             }
         } else if cache_ok
             && s1 < active
@@ -2068,6 +2511,18 @@ pub fn start_shootdodge_pose(
     AIM_DIR_LOCAL_BITS[2].store(0.0f32.to_bits(), Ordering::Relaxed);
     BODY_ROLL_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     BODY_ROLL_RAD_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    PRONE_GROUND_W_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    PRONE_GROUND_W_CUR_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    GROUND_DROP_ADJ_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    GROUND_DROP_ADJ_CUR_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SLOPE_PITCH_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SLOPE_PITCH_CUR_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SLOPE_ROLL_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SLOPE_ROLL_CUR_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    CRAWL_STRIDE_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    CRAWL_STRIDE_CUR_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    GROUNDING_LAST_DROP_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    GROUNDING_MAX_SLOPE_DEG_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     LAST_SMOOTH_MS.store(now, Ordering::Relaxed);
     APPLIED_FRAMES.store(0, Ordering::Relaxed);
     PEAK_ANGLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
@@ -2158,12 +2613,95 @@ pub fn transition_shootdodge_pose(
         u,
     );
 
-    POSE_START_ANGLE_BITS.store(cur.angle_rad.to_bits(), Ordering::Relaxed);
+    // When transitioning back to upright (StandUp: `target_angle_rad == 0`), absorb any active
+    // live terrain-grounding offset & slope pitch directly into the start sample so C0 continuity
+    // is exact (`delta == 0`) with zero vertical or angular pop as the character stands up.
+    let mut start_angle = cur.angle_rad;
+    let mut start_drop = cur.drop_z;
+    if target_angle_rad.abs() <= 1e-4 {
+        let pose_w = smootherstep((cur.angle_rad.abs() / POSE_FULL_ANGLE_RAD).clamp(0.0, 1.0));
+        let gw_eff = f32::from_bits(PRONE_GROUND_W_CUR_BITS.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+            * pose_w;
+        let cur_pitch = f32::from_bits(SLOPE_PITCH_CUR_BITS.load(Ordering::Relaxed));
+        let cur_drop_adj = f32::from_bits(GROUND_DROP_ADJ_CUR_BITS.load(Ordering::Relaxed));
+        start_angle -= cur_pitch * gw_eff;
+        start_drop += cur_drop_adj * gw_eff;
+        PRONE_GROUND_W_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+        GROUND_DROP_ADJ_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+        GROUND_DROP_ADJ_CUR_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+        SLOPE_PITCH_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+        SLOPE_PITCH_CUR_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+        SLOPE_ROLL_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+        CRAWL_STRIDE_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    }
+
+    POSE_START_ANGLE_BITS.store(start_angle.to_bits(), Ordering::Relaxed);
     POSE_TARGET_ANGLE_BITS.store(target_angle_rad.to_bits(), Ordering::Relaxed);
-    POSE_START_DROP_BITS.store(cur.drop_z.to_bits(), Ordering::Relaxed);
+    POSE_START_DROP_BITS.store(start_drop.to_bits(), Ordering::Relaxed);
     POSE_TARGET_DROP_BITS.store(target_drop_z.to_bits(), Ordering::Relaxed);
     POSE_START_MS.store(now, Ordering::Relaxed);
     POSE_DUR_MS.store(blend_ms.max(16), Ordering::Relaxed);
+}
+
+/// Updates live terrain-grounding & crawl stride targets while prone; `skel_update_hook`
+/// exponentially smooths all channels at full render FPS so stairs, curbs, and hills never jitter.
+pub fn update_prone_grounding(
+    me: &Ped<'_>,
+    base_prone_drop_z: f32,
+    target_drop_z: f32,
+    slope_pitch_rad: f32,
+    slope_roll_rad: f32,
+    crawl_stride: f32,
+) {
+    if MODE.load(Ordering::Relaxed) != MODE_SHOOTDODGE_POSE {
+        return;
+    }
+    let skel = native_mesh::ped_skeleton(me);
+    if plausible(skel) {
+        TARGET_SKEL.store(skel, Ordering::Relaxed);
+        LAST_PLAYER_SKEL.store(skel, Ordering::Relaxed);
+    }
+    TARGET_PED.store(me.address(), Ordering::Relaxed);
+
+    let drop_adj = if target_drop_z.is_finite() && base_prone_drop_z.is_finite() {
+        (target_drop_z - base_prone_drop_z).clamp(PRONE_DROP_ADJ_MIN, PRONE_DROP_ADJ_MAX)
+    } else {
+        0.0
+    };
+    let pitch = if slope_pitch_rad.is_finite() {
+        slope_pitch_rad.clamp(-PRONE_MAX_SLOPE_PITCH_RAD, PRONE_MAX_SLOPE_PITCH_RAD)
+    } else {
+        0.0
+    };
+    let sroll = if slope_roll_rad.is_finite() {
+        slope_roll_rad.clamp(-PRONE_MAX_SLOPE_ROLL_RAD, PRONE_MAX_SLOPE_ROLL_RAD)
+    } else {
+        0.0
+    };
+    let stride = if crawl_stride.is_finite() {
+        crawl_stride.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+
+    PRONE_GROUND_W_TARGET_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+    GROUND_DROP_ADJ_TARGET_BITS.store(drop_adj.to_bits(), Ordering::Relaxed);
+    SLOPE_PITCH_TARGET_BITS.store(pitch.to_bits(), Ordering::Relaxed);
+    SLOPE_ROLL_TARGET_BITS.store(sroll.to_bits(), Ordering::Relaxed);
+    CRAWL_STRIDE_TARGET_BITS.store(stride.to_bits(), Ordering::Relaxed);
+}
+
+/// Returns the current render-smoothed body roll-over angle (rad) around the prone spine axis.
+pub fn current_body_roll_rad() -> f32 {
+    f32::from_bits(BODY_ROLL_RAD_BITS.load(Ordering::Relaxed))
+}
+
+/// Returns `(last_grounded_drop_z_m, max_slope_pitch_deg)` telemetry for end-of-dive logs.
+pub fn grounding_stats() -> (f32, f32) {
+    (
+        f32::from_bits(GROUNDING_LAST_DROP_BITS.load(Ordering::Relaxed)),
+        f32::from_bits(GROUNDING_MAX_SLOPE_DEG_BITS.load(Ordering::Relaxed)),
+    )
 }
 
 /// Returns `(secmo_hook_installed, zeroed_garment_calls, max_orig_weight_byte, normal_player_calls)`.
@@ -2218,6 +2756,16 @@ pub fn clear_with_stats() -> (u64, f32) {
     CRAWL_SWAY_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     BODY_ROLL_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     BODY_ROLL_RAD_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    PRONE_GROUND_W_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    PRONE_GROUND_W_CUR_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    GROUND_DROP_ADJ_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    GROUND_DROP_ADJ_CUR_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SLOPE_PITCH_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SLOPE_PITCH_CUR_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SLOPE_ROLL_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    SLOPE_ROLL_CUR_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    CRAWL_STRIDE_TARGET_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    CRAWL_STRIDE_CUR_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     AIM_TARGET_LOCAL_BITS[0].store(0.0f32.to_bits(), Ordering::Relaxed);
     AIM_TARGET_LOCAL_BITS[1].store(1.0f32.to_bits(), Ordering::Relaxed);
     AIM_TARGET_LOCAL_BITS[2].store(0.0f32.to_bits(), Ordering::Relaxed);

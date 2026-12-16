@@ -153,11 +153,28 @@ const MAX_TICK_DT_MS: u64 = 250;
 /// Horizontal airborne dive tilt (~80.2 deg) and vertical tuck offset (m).
 const SHOOTDODGE_AIR_ANGLE_RAD: f32 = 1.40;
 const SHOOTDODGE_AIR_DROP_Z: f32 = -0.34;
-/// Horizontal prone ground-shooting tilt (~82.5 deg) and ground-resting pelvis drop (m).
-/// Ground surface sits at `z_obj = -0.92 m`, pelvis at `+0.045 m`; `-0.72 m` places the torso
-/// cleanly on the pavement without floating or clipping underground.
-const SHOOTDODGE_PRONE_ANGLE_RAD: f32 = 1.44;
-const SHOOTDODGE_PRONE_DROP_Z: f32 = -0.72;
+/// Horizontal prone ground-shooting tilt (`90.0 deg`, truly flush with flat ground before live
+/// terrain slope pitch) and fallback pelvis drop (m) for typical `~0.96 m` standing ped clearance.
+/// Live multi-point raycast grounding adjusts `drop_z` dynamically to exact `ped_z - ground_z`
+/// across Jason, Lucia, curbs, stairs, and hills so the body never hovers above the terrain.
+const SHOOTDODGE_PRONE_ANGLE_RAD: f32 = core::f32::consts::FRAC_PI_2;
+const SHOOTDODGE_PRONE_DROP_Z: f32 = -0.87;
+/// Target pelvis bone centerline height above the terrain surface (m) while lying belly-down or
+/// supine (`0.135 m`, matching human pelvis/torso half-thickness so belly, hips, thighs, and
+/// boots rest flush on the pavement with zero air gap and zero floor penetration).
+const PRONE_PELVIS_GROUND_HEIGHT_FLAT: f32 = 0.135;
+/// Target pelvis bone centerline height above the terrain surface (m) when rolled onto the side
+/// (`0.175 m`, matching lateral hip/shoulder half-width while aiming sideways).
+const PRONE_PELVIS_GROUND_HEIGHT_SIDE: f32 = 0.175;
+/// Longitudinal half-span (m) from pelvis to head/chest (`+0.55 m`) and knees/feet (`-0.55 m`)
+/// for 3-point prone terrain slope probing (handles smooth hills, curbs, and staircases).
+const PRONE_PROBE_SPAN_M: f32 = 0.55;
+/// Maximum accepted vertical difference (m) between an end probe and the center pelvis hit before
+/// treating that end probe as a wall/table/cliff outlier (`0.55 m` over `0.55 m` == 45 deg).
+const PRONE_PROBE_MAX_STEP_M: f32 = 0.55;
+/// Safe clamp range for dynamically computed prone pelvis `drop_z` (ped object space, m).
+const PRONE_DROP_Z_MIN: f32 = -1.25;
+const PRONE_DROP_Z_MAX: f32 = -0.45;
 /// Max per-tick heading turn step (rad) for smooth 360-degree prone & airborne aim tracking.
 const MAX_HEADING_STEP_RAD: f32 = 0.28;
 
@@ -550,6 +567,177 @@ fn compute_crawl_sway_rad(crawl_dist_m: f32, crawling: bool) -> f32 {
     let q = roll_anim::quat_from_axis_angle([0.0, 0.0, 1.0], phase * 2.0);
     // `q[2]` is `sin(phase)` for unit rotation around +Z by `2 * phase`.
     q[2] * PRONE_CRAWL_SWAY_RAD
+}
+
+/// Computes the signed low-crawl leg stride phase in `[-1.0, 1.0]` synchronized with distance
+/// crawled (`+` = left leg forward-splay, `-` = right leg forward-splay, `0.0` when stationary).
+fn compute_crawl_stride(crawl_dist_m: f32, crawling: bool) -> f32 {
+    if !crawling || !crawl_dist_m.is_finite() || crawl_dist_m <= 0.0 {
+        return 0.0;
+    }
+    let phase = crawl_dist_m * (core::f32::consts::TAU * 1.35);
+    let (s, _) = roll_anim::sin_cos_f32(phase);
+    s.clamp(-1.0, 1.0)
+}
+
+/// Single downward raycast hit on the ground surface under or near the prone ped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GroundSample {
+    z: f32,
+    normal: Vec3,
+}
+
+/// Live terrain-hugging grounding targets computed from 3-point prone ground probes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ProneGroundTarget {
+    /// Target skeleton `drop_z` (object-space m) that seats the pelvis flush on the terrain.
+    drop_z: f32,
+    /// Longitudinal terrain slope pitch (rad): `+` = uphill toward head, `-` = downhill toward head.
+    slope_pitch_rad: f32,
+    /// Lateral cross-slope roll (rad): `+` = left side higher than right side.
+    slope_roll_rad: f32,
+    /// Effective supporting ground Z under the pelvis (world m).
+    effective_ground_z: f32,
+}
+
+/// Converts the prone dive `axis_local` (`[-dy, dx, 0]`) into the world-space horizontal unit
+/// vector pointing from the ped's feet toward their head.
+fn compute_prone_spine_world(axis_local: [f32; 3], ped_basis: [Vec3; 3]) -> Vec3 {
+    // In entity-local space, `spine_horiz = (axis_local[1], -axis_local[0], 0)`.
+    let sx = axis_local[1];
+    let sy = -axis_local[0];
+    let right = ped_basis[0];
+    let fwd = ped_basis[1];
+    let wx = right.x * sx + fwd.x * sy;
+    let wy = right.y * sx + fwd.y * sy;
+    let len = Vec3::new(wx, wy, 0.0).length();
+    if !len.is_finite() || len <= 1e-4 {
+        Vec3::new(0.0, 1.0, 0.0)
+    } else {
+        Vec3::new(wx / len, wy / len, 0.0)
+    }
+}
+
+/// Computes live terrain-hugging `drop_z`, longitudinal `slope_pitch_rad`, and cross-slope
+/// `slope_roll_rad` from 3-point vertical ground probes (`center` under pelvis, `head_z` at
+/// `+PRONE_PROBE_SPAN_M` along `spine_horiz_world`, and `feet_z` at `-PRONE_PROBE_SPAN_M`).
+///
+/// - Flat ground: aligns to `0 deg` slope and places pelvis centerline at `ground_z + 0.135 m`
+///   (belly-down / supine) or `ground_z + 0.175 m` (side-lying) regardless of standing capsule Z.
+/// - Hills / ramps / staircases: derives inclination directly from the 3-point body span so
+///   staircases hug the stair angle instead of jittering flat on individual treads.
+/// - Curbs / convex crests / ledges: rejects wall/cliff outlier probes (`|dz| > 0.55 m`) and
+///   prevents convex crests or concave curb corners from clipping the torso.
+fn compute_prone_ground_target(
+    ped_z: f32,
+    center: Option<GroundSample>,
+    head_z: Option<f32>,
+    feet_z: Option<f32>,
+    spine_horiz_world: Vec3,
+    side_factor: f32,
+) -> ProneGroundTarget {
+    if !ped_z.is_finite() {
+        return ProneGroundTarget {
+            drop_z: SHOOTDODGE_PRONE_DROP_Z,
+            slope_pitch_rad: 0.0,
+            slope_roll_rad: 0.0,
+            effective_ground_z: 0.0,
+        };
+    }
+    let Some(c) = center else {
+        return ProneGroundTarget {
+            drop_z: SHOOTDODGE_PRONE_DROP_Z,
+            slope_pitch_rad: 0.0,
+            slope_roll_rad: 0.0,
+            effective_ground_z: ped_z - 0.96,
+        };
+    };
+    if !c.z.is_finite() {
+        return ProneGroundTarget {
+            drop_z: SHOOTDODGE_PRONE_DROP_Z,
+            slope_pitch_rad: 0.0,
+            slope_roll_rad: 0.0,
+            effective_ground_z: ped_z - 0.96,
+        };
+    }
+
+    let spine_len = Vec3::new(spine_horiz_world.x, spine_horiz_world.y, 0.0).length();
+    let spine = if spine_len.is_finite() && spine_len > 1e-4 {
+        Vec3::new(spine_horiz_world.x / spine_len, spine_horiz_world.y / spine_len, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let spine_left = Vec3::new(-spine.y, spine.x, 0.0);
+
+    // Filter end probes against wall/table/cliff outliers (> 0.55 m away from pelvis ground).
+    let valid_head = head_z.filter(|z| z.is_finite() && (*z - c.z).abs() <= PRONE_PROBE_MAX_STEP_M);
+    let valid_feet = feet_z.filter(|z| z.is_finite() && (*z - c.z).abs() <= PRONE_PROBE_MAX_STEP_M);
+
+    let normal_valid = c.normal.x.is_finite()
+        && c.normal.y.is_finite()
+        && c.normal.z.is_finite()
+        && c.normal.z >= 0.50;
+
+    let raw_pitch = match (valid_head, valid_feet) {
+        (Some(hz), Some(fz)) => roll_anim::atan2_f32(hz - fz, 2.0 * PRONE_PROBE_SPAN_M),
+        (Some(hz), None) => roll_anim::atan2_f32(hz - c.z, PRONE_PROBE_SPAN_M),
+        (None, Some(fz)) => roll_anim::atan2_f32(c.z - fz, PRONE_PROBE_SPAN_M),
+        (None, None) => {
+            if normal_valid {
+                let dot_spine = c.normal.x * spine.x + c.normal.y * spine.y;
+                roll_anim::atan2_f32(-dot_spine, c.normal.z)
+            } else {
+                0.0
+            }
+        }
+    };
+    let slope_pitch_rad = raw_pitch.clamp(
+        -roll_anim::PRONE_MAX_SLOPE_PITCH_RAD,
+        roll_anim::PRONE_MAX_SLOPE_PITCH_RAD,
+    );
+
+    let slope_roll_rad = if normal_valid {
+        let dot_left = c.normal.x * spine_left.x + c.normal.y * spine_left.y;
+        roll_anim::atan2_f32(-dot_left, c.normal.z).clamp(
+            -roll_anim::PRONE_MAX_SLOPE_ROLL_RAD,
+            roll_anim::PRONE_MAX_SLOPE_ROLL_RAD,
+        )
+    } else {
+        0.0
+    };
+
+    // Support height: exact `c.z` on flat/uniform slopes & convex crests; lifts gently across
+    // concave curb step-ups so torso/knees don't clip into the inner corner.
+    let effective_ground_z = match (valid_head, valid_feet) {
+        (Some(hz), Some(fz)) => {
+            let chord_mid = 0.5 * (hz + fz);
+            if chord_mid > c.z {
+                c.z + (chord_mid - c.z).min(0.12) * 0.5
+            } else {
+                c.z
+            }
+        }
+        _ => c.z,
+    };
+
+    let sf = if side_factor.is_finite() {
+        side_factor.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let body_thickness = PRONE_PELVIS_GROUND_HEIGHT_FLAT
+        + (PRONE_PELVIS_GROUND_HEIGHT_SIDE - PRONE_PELVIS_GROUND_HEIGHT_FLAT) * sf;
+    let (_, cos_pitch) = roll_anim::sin_cos_f32(slope_pitch_rad);
+    let vert_clearance = body_thickness / cos_pitch.clamp(0.75, 1.0);
+    let raw_drop_z = (effective_ground_z + vert_clearance) - (ped_z + roll_anim::ROLL_PIVOT_Z);
+    let drop_z = raw_drop_z.clamp(PRONE_DROP_Z_MIN, PRONE_DROP_Z_MAX);
+
+    ProneGroundTarget {
+        drop_z,
+        slope_pitch_rad,
+        slope_roll_rad,
+        effective_ground_z,
+    }
 }
 
 /// Wraps an angle in radians into `(-PI, PI]`.
@@ -1591,6 +1779,7 @@ struct ModState {
     dive_fire_src: &'static str,
     dive_last_wep_hash: u32,
     dive_pose_stage: u8,
+    dive_axis_local: [f32; 3],
     dive_crawl_m: f32,
     last_crawl_ms: u64,
     last_aim_update_ms: u64,
@@ -1633,6 +1822,7 @@ impl ModState {
             dive_fire_src: "none",
             dive_last_wep_hash: 0,
             dive_pose_stage: 0,
+            dive_axis_local: [-1.0, 0.0, 0.0],
             dive_crawl_m: 0.0,
             last_crawl_ms: 0,
             last_aim_update_ms: 0,
@@ -1892,6 +2082,7 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
 
     let is_balanced_roll = cfg.style == DiveStyle::CombatRoll;
     let engine_tag: &'static str;
+    let mut shootdodge_axis_local = [-1.0f32, 0.0, 0.0];
 
     // Both styles keep Euphoria ragdoll strictly OFF (`allow_ragdoll = false`) so the character
     // never flails, stumbles off-balance, or enters helpless falling tasks.
@@ -1928,6 +2119,7 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
             DiveDirKind::Left => roll_anim::local_axis_for_cardinal(-1.0, 0.0),
             DiveDirKind::Backward => roll_anim::local_axis_for_cardinal(0.0, -1.0),
         };
+        shootdodge_axis_local = axis_local;
         let pose_ok = roll_anim::start_shootdodge_pose(
             &me,
             axis_local,
@@ -1959,6 +2151,7 @@ fn start_dive(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> core::result::Resu
                 st.dive_fire_src = "none";
                 st.dive_last_wep_hash = weapon_in_hand.map_or(0, Weapon::hash);
                 st.dive_pose_stage = 0;
+                st.dive_axis_local = shootdodge_axis_local;
                 st.dive_crawl_m = 0.0;
                 st.last_crawl_ms = now_ms;
                 st.last_aim_update_ms = now_ms;
@@ -2711,30 +2904,34 @@ fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
             let move_lr = controls::value(g, controls::MOVE_LR);
             let move_ud = controls::value(g, controls::MOVE_UD);
             let mut crawled = false;
-            if let (Some(crawl_vel), Ok(cur_pos)) = (
+            let cur_pos_opt = me.position().ok();
+            let mut ground_pos = cur_pos_opt;
+            let mut center_sample = cur_pos_opt.and_then(|p| ground_sample_below(g, me, p));
+            if let (Some(crawl_vel), Some(cur_pos)) = (
                 compute_prone_crawl_velocity(cam.rotation.yaw, move_lr, move_ud),
-                me.position(),
+                cur_pos_opt,
             ) {
                 let speed = crawl_vel.length();
                 if speed > 1e-3 {
                     let crawl_dir = Vec3::new(crawl_vel.x / speed, crawl_vel.y / speed, 0.0);
                     let dt_s = dt_ms as f32 * 0.001;
                     let step_xy = Vec3::new(crawl_vel.x * dt_s, crawl_vel.y * dt_s, 0.0);
-                    let wall_hit = wall_ahead_dist(g, me, cur_pos, crawl_dir, PRONE_CRAWL_WALL_CLEARANCE_M);
-                    let cur_gz = ground_z_below(g, me, cur_pos);
-                    let next_probe = Vec3::new(cur_pos.x + step_xy.x, cur_pos.y + step_xy.y, cur_pos.z);
-                    let next_gz = ground_z_below(g, me, next_probe);
-                    if let (Some(cgz), Some(next_pos)) = (
-                        cur_gz,
-                        cur_gz.and_then(|gz| {
-                            validate_prone_crawl_step(cur_pos, gz, step_xy, wall_hit, next_gz)
-                        }),
-                    ) {
-                        let _ = cgz;
+                    let wall_hit =
+                        wall_ahead_dist(g, me, cur_pos, crawl_dir, PRONE_CRAWL_WALL_CLEARANCE_M);
+                    let cur_gz = center_sample.map(|s| s.z);
+                    let next_probe =
+                        Vec3::new(cur_pos.x + step_xy.x, cur_pos.y + step_xy.y, cur_pos.z);
+                    let next_sample = ground_sample_below(g, me, next_probe);
+                    let next_gz = next_sample.map(|s| s.z);
+                    if let Some(next_pos) = cur_gz.and_then(|gz| {
+                        validate_prone_crawl_step(cur_pos, gz, step_xy, wall_hit, next_gz)
+                    }) {
                         if me.entity().set_position(next_pos).is_ok() {
                             let _ = me.set_velocity(Vec3::new(crawl_vel.x, crawl_vel.y, 0.0));
                             st.dive_crawl_m += step_xy.length();
                             roll_anim::set_crawl_sway(compute_crawl_sway_rad(st.dive_crawl_m, true));
+                            ground_pos = Some(next_pos);
+                            center_sample = next_sample;
                             crawled = true;
                         }
                     }
@@ -2744,6 +2941,21 @@ fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
                 roll_anim::set_crawl_sway(0.0);
                 // Plant solidly on the ground (zero sliding or ragdoll flop) while aiming 360 degrees.
                 let _ = me.set_velocity(Vec3::new(0.0, 0.0, v.z.min(0.0)));
+            }
+            // Continuously hug the live 3-point terrain surface (flat ground, curbs, stairs, and
+            // slopes) on EVERY prone tick — both stationary and actively crawling — so the body
+            // stays flush on the pavement with zero hovering.
+            if let Some(pos) = ground_pos {
+                update_live_prone_grounding(
+                    g,
+                    me,
+                    st.dive_axis_local,
+                    pos,
+                    ped_basis,
+                    center_sample,
+                    st.dive_crawl_m,
+                    crawled,
+                );
             }
             st.flight = Some(f);
             return;
@@ -2785,6 +2997,18 @@ fn fly_step(g: &Game<'_>, me: &Ped<'_>, st: &mut ModState, now_ms: u64) {
                     SHOOTDODGE_PRONE_DROP_Z,
                     SHOOTDODGE_LANDING_BLEND_MS,
                 );
+                if let Ok(pos) = me.position() {
+                    update_live_prone_grounding(
+                        g,
+                        me,
+                        st.dive_axis_local,
+                        pos,
+                        ped_basis,
+                        None,
+                        st.dive_crawl_m,
+                        false,
+                    );
+                }
             }
         }
         st.flight = Some(f);
@@ -2822,13 +3046,66 @@ fn wall_ahead_dist(g: &Game<'_>, me: &Ped<'_>, pos: Vec3, dir: Vec3, dist: f32) 
         .is_some()
 }
 
-fn ground_z_below(g: &Game<'_>, me: &Ped<'_>, pos: Vec3) -> Option<f32> {
-    let start = pos + Vec3::new(0.0, 0.0, 0.45);
+fn ground_sample_below(g: &Game<'_>, me: &Ped<'_>, pos: Vec3) -> Option<GroundSample> {
+    let start = pos + Vec3::new(0.0, 0.0, 0.65);
     let end = pos - Vec3::new(0.0, 0.0, 2.5);
     g.raycast(start, end, Hits::MAP | Hits::OBJECTS | Hits::VEHICLES, Some(&me.entity()))
         .ok()
         .flatten()
-        .map(|hit| hit.position.z)
+        .map(|hit| GroundSample {
+            z: hit.position.z,
+            normal: hit.normal,
+        })
+}
+
+fn ground_z_below(g: &Game<'_>, me: &Ped<'_>, pos: Vec3) -> Option<f32> {
+    ground_sample_below(g, me, pos).map(|s| s.z)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_live_prone_grounding(
+    g: &Game<'_>,
+    me: &Ped<'_>,
+    axis_local: [f32; 3],
+    ped_pos: Vec3,
+    ped_basis: [Vec3; 3],
+    precomputed_center: Option<GroundSample>,
+    crawl_dist_m: f32,
+    crawling: bool,
+) {
+    let spine_world = compute_prone_spine_world(axis_local, ped_basis);
+    let center = precomputed_center.or_else(|| ground_sample_below(g, me, ped_pos));
+    let head_probe = Vec3::new(
+        ped_pos.x + spine_world.x * PRONE_PROBE_SPAN_M,
+        ped_pos.y + spine_world.y * PRONE_PROBE_SPAN_M,
+        ped_pos.z,
+    );
+    let feet_probe = Vec3::new(
+        ped_pos.x - spine_world.x * PRONE_PROBE_SPAN_M,
+        ped_pos.y - spine_world.y * PRONE_PROBE_SPAN_M,
+        ped_pos.z,
+    );
+    let head_z = ground_z_below(g, me, head_probe);
+    let feet_z = ground_z_below(g, me, feet_probe);
+    let side_factor =
+        roll_anim::prone_side_lying_factor(axis_local, roll_anim::current_body_roll_rad());
+    let target = compute_prone_ground_target(
+        ped_pos.z,
+        center,
+        head_z,
+        feet_z,
+        spine_world,
+        side_factor,
+    );
+    let stride = compute_crawl_stride(crawl_dist_m, crawling);
+    roll_anim::update_prone_grounding(
+        me,
+        SHOOTDODGE_PRONE_DROP_Z,
+        target.drop_z,
+        target.slope_pitch_rad,
+        target.slope_roll_rad,
+        stride,
+    );
 }
 
 fn read_prone_input(g: &Game<'_>, natives: &mut Natives) -> ProneInput {
@@ -2904,10 +3181,11 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                 let (secmo_ok, secmo_zeroed, secmo_orig_w, secmo_norm) = roll_anim::secmo_stats();
                 let (hair_ok, hair_zeroed, hair_orig_w, hair_norm) = roll_anim::hair_stats();
                 let (hb_ok, hb_refreshed) = roll_anim::hair_bounds_stats();
+                let (g_drop_z, g_max_slope_deg) = roll_anim::grounding_stats();
                 let (aim_frames, aim_max_deg, t1_cnt, t2_cnt, t3_cnt, ph_r_tier) =
                     roll_anim::aim_stats();
                 viper::log!(
-                    "dive-and-shoot v{MOD_VERSION}: {} ended (engine={}, pose_frames={}, peak_deg={:.1}, aim_frames={}, aim_max_deg={:.1}, tiers={}/{}/{} phR={}, prone_ms={}, crawl={:.2}m, secmo={}[zeroed={} orig_w={} norm={}], hair={}[zeroed={} orig_w={} norm={}], hbounds={}[refreshed={}]), moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={} [air={} ground={} cw={} fb={} att={}], max_rt={:.2}, dis_atk={:.2}, fire_src={}, wep={:#x})",
+                    "dive-and-shoot v{MOD_VERSION}: {} ended (engine={}, pose_frames={}, peak_deg={:.1}, aim_frames={}, aim_max_deg={:.1}, tiers={}/{}/{} phR={}, prone_ms={}, crawl={:.2}m, ground=[drop={:.2}m max_slope={:.1}deg], secmo={}[zeroed={} orig_w={} norm={}], hair={}[zeroed={} orig_w={} norm={}], hbounds={}[refreshed={}]), moved {:.2} m (peak dz {:+.2} m, final dz {:+.2} m, shots={} [air={} ground={} cw={} fb={} att={}], max_rt={:.2}, dis_atk={:.2}, fire_src={}, wep={:#x})",
                     st.sm.style.label(),
                     st.last_engine,
                     st.last_roll_stats.0,
@@ -2920,6 +3198,8 @@ fn tick_mod(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
                     ph_r_tier,
                     st.sm.prone_hold_ms(),
                     st.dive_crawl_m,
+                    g_drop_z,
+                    g_max_slope_deg,
                     if secmo_ok { "on" } else { "off" },
                     secmo_zeroed,
                     secmo_orig_w,
@@ -4619,6 +4899,543 @@ mod tests {
             let behind = cur_frame.wrapping_sub(2);
             let stale_behind = roll_anim::stale_frame_stamp(behind);
             assert!(cur_frame.wrapping_sub(stale_behind) > 4);
+        }
+    }
+
+    #[test]
+    fn v0120_flat_ground_crawl_z_grounding_eliminates_hover_gap() {
+        use viper::facial::TransformV;
+        use viper_rt::layout::game::native_mesh as nm;
+
+        const N: usize = 14;
+        // 0:Pelvis, 1:Spine1, 2:Spine3, 3:Spine4, 4:Head, 5:L_Hand, 6:R_Hand, 7:PH_R_Hand,
+        // 8:L_Thigh, 9:L_Calf, 10:L_Foot, 11:R_Thigh, 12:R_Calf, 13:R_Foot
+        let tiers: [u8; N] = [0, 1, 2, 3, 3, 3, 3, 3, 4, 5, 5, 6, 7, 7];
+        let rest_pos: [[f32; 3]; N] = [
+            [0.0, 0.0, 0.045],    // 0 Pelvis
+            [0.0, 0.0, 0.16],     // 1 Spine1
+            [0.0, 0.0, 0.40],     // 2 Spine3
+            [0.0, 0.0, 0.50],     // 3 Spine4
+            [0.0, 0.02, 0.68],    // 4 Head
+            [-0.08, 0.48, 0.46],  // 5 L_Hand
+            [0.06, 0.52, 0.46],   // 6 R_Hand
+            [0.06, 0.64, 0.47],   // 7 PH_R_Hand
+            [-0.10, 0.0, -0.02],  // 8 L_Thigh
+            [-0.10, 0.0, -0.46],  // 9 L_Calf
+            [-0.10, 0.0, -0.90],  // 10 L_Foot
+            [0.10, 0.0, -0.02],   // 11 R_Thigh
+            [0.10, 0.0, -0.46],   // 12 R_Calf
+            [0.10, 0.0, -0.90],   // 13 R_Foot
+        ];
+        let mut raw = vec![0u8; (2 * N + 2) * nm::TRANSFORM_V_SIZE];
+        let obj_base = (N + 1) * nm::TRANSFORM_V_SIZE;
+        let read_p = |buf: &[u8], slot: usize| -> [f32; 3] {
+            let xf = unsafe {
+                core::ptr::read_unaligned(
+                    buf.as_ptr().add(obj_base + slot * nm::TRANSFORM_V_SIZE) as *const TransformV,
+                )
+            };
+            [xf.trans[0], xf.trans[1], xf.trans[2]]
+        };
+
+        let ground_z = 12.40f32;
+        let flat_center = GroundSample {
+            z: ground_z,
+            normal: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let spine_world = Vec3::new(0.0, 1.0, 0.0);
+
+        // Across Lucia (0.92 m), Jason (0.98 m), and high-capsule crawl (1.08 m), pelvis & legs
+        // must ALWAYS rest snugly at `ground_z + 0.135 m` (zero floating hover gap!).
+        for &clearance in &[0.92f32, 0.98, 1.08] {
+            let ped_z = ground_z + clearance;
+            let tgt = compute_prone_ground_target(
+                ped_z,
+                Some(flat_center),
+                Some(ground_z),
+                Some(ground_z),
+                spine_world,
+                0.0,
+            );
+            assert!(tgt.slope_pitch_rad.abs() < 1e-4);
+            assert!(tgt.slope_roll_rad.abs() < 1e-4);
+
+            for slot in 0..N {
+                let mut pos = rest_pos[slot];
+                // Simulate slight underlying aim/walk lean on pelvis (+0.07 Y, +0.04 Z).
+                if slot == 0 {
+                    pos = [0.01, 0.07, 0.085];
+                }
+                let xf = TransformV {
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                    trans: [pos[0], pos[1], pos[2], 0.0],
+                    scale: [1.0, 1.0, 1.0, 0.0],
+                };
+                unsafe {
+                    core::ptr::write_unaligned(
+                        raw.as_mut_ptr().add(obj_base + slot * nm::TRANSFORM_V_SIZE)
+                            as *mut TransformV,
+                        xf,
+                    );
+                }
+            }
+
+            let sample = roll_anim::RigidPoseSample {
+                angle_rad: SHOOTDODGE_PRONE_ANGLE_RAD,
+                drop_z: SHOOTDODGE_PRONE_DROP_Z,
+            };
+            let grounding = roll_anim::ProneGrounding {
+                ground_w: 1.0,
+                drop_adj_z: tgt.drop_z - SHOOTDODGE_PRONE_DROP_Z,
+                slope_pitch_rad: tgt.slope_pitch_rad,
+                slope_roll_rad: tgt.slope_roll_rad,
+                crawl_stride: 0.0,
+            };
+            let slots = roll_anim::GroundedPoseSlots {
+                pelvis: Some(0),
+                l_thigh: Some(8),
+                l_calf: Some(9),
+                l_foot: Some(10),
+                r_thigh: Some(11),
+                r_calf: Some(12),
+                r_foot: Some(13),
+            };
+            let (ok, _) = unsafe {
+                roll_anim::apply_shootdodge_aim_pose_grounded_to_buffer(
+                    raw.as_mut_ptr() as usize,
+                    N,
+                    [-1.0, 0.0, 0.0],
+                    sample,
+                    0.0,
+                    0.0,
+                    [0.0, 1.0, 0.0],
+                    grounding,
+                    &tiers,
+                    1,
+                    2,
+                    3,
+                    slots,
+                )
+            };
+            assert!(ok);
+
+            let pel_world_z = ped_z + read_p(&raw, 0)[2];
+            let l_knee_world_z = ped_z + read_p(&raw, 9)[2];
+            let l_foot_world_z = ped_z + read_p(&raw, 10)[2];
+            assert!(
+                (pel_world_z - (ground_z + PRONE_PELVIS_GROUND_HEIGHT_FLAT)).abs() < 1e-3,
+                "clearance={clearance}: pelvis world Z {pel_world_z} should equal ground + 0.135"
+            );
+            assert!(
+                l_knee_world_z > ground_z + 0.08 && l_knee_world_z < ground_z + 0.22,
+                "clearance={clearance}: knee world Z {l_knee_world_z} floated or clipped (ground={ground_z})"
+            );
+            assert!(
+                l_foot_world_z > ground_z + 0.08 && l_foot_world_z < ground_z + 0.24,
+                "clearance={clearance}: foot world Z {l_foot_world_z} floated or clipped (ground={ground_z})"
+            );
+        }
+
+        // Side-lying (aiming sideways, `side_factor == 1.0`) smoothly raises pelvis clearance to
+        // `PRONE_PELVIS_GROUND_HEIGHT_SIDE` (0.175 m) to accommodate lateral hip/shoulder width.
+        let side_f = roll_anim::prone_side_lying_factor([-1.0, 0.0, 0.0], core::f32::consts::FRAC_PI_2);
+        assert!((side_f - 1.0).abs() < 1e-3);
+        let belly_f = roll_anim::prone_side_lying_factor([-1.0, 0.0, 0.0], 0.0);
+        assert!(belly_f.abs() < 1e-3);
+        let side_tgt = compute_prone_ground_target(
+            ground_z + 0.96,
+            Some(flat_center),
+            Some(ground_z),
+            Some(ground_z),
+            spine_world,
+            side_f,
+        );
+        let side_pel_h = (ground_z + 0.96) + roll_anim::ROLL_PIVOT_Z + side_tgt.drop_z - ground_z;
+        assert!((side_pel_h - PRONE_PELVIS_GROUND_HEIGHT_SIDE).abs() < 1e-3);
+    }
+
+    #[test]
+    fn v0120_uphill_downhill_and_stair_slope_alignment_all_four_directions() {
+        use viper::facial::{quat_rotate_vec3, TransformV};
+        use viper_rt::layout::game::native_mesh as nm;
+
+        let basis_n = math::basis(0.0);
+        let dives = [
+            ("Forward", roll_anim::local_axis_for_cardinal(0.0, 1.0)),
+            ("Right", roll_anim::local_axis_for_cardinal(1.0, 0.0)),
+            ("Left", roll_anim::local_axis_for_cardinal(-1.0, 0.0)),
+            ("Backward", roll_anim::local_axis_for_cardinal(0.0, -1.0)),
+        ];
+
+        const N: usize = 11;
+        let tiers: [u8; N] = [0, 0, 0, 1, 1, 2, 3, 3, 3, 3, 3];
+        let rest_pos: [[f32; 3]; N] = [
+            [0.0, 0.0, 0.045],   // 0 Pelvis
+            [-0.10, 0.0, -0.88], // 1 L_Foot
+            [0.10, 0.0, -0.88],  // 2 R_Foot
+            [0.0, 0.0, 0.16],    // 3 Spine1
+            [0.0, 0.0, 0.28],    // 4 Spine2
+            [0.0, 0.0, 0.40],    // 5 Spine3
+            [0.0, 0.0, 0.50],    // 6 Spine4
+            [0.0, 0.02, 0.68],   // 7 Head
+            [-0.08, 0.48, 0.46], // 8 L_Hand
+            [0.06, 0.52, 0.46],  // 9 R_Hand
+            [0.06, 0.64, 0.47],  // 10 PH_R_Hand
+        ];
+        let mut raw = vec![0u8; (2 * N + 2) * nm::TRANSFORM_V_SIZE];
+        let obj_base = (N + 1) * nm::TRANSFORM_V_SIZE;
+        let read_obj = |buf: &[u8], slot: usize| -> TransformV {
+            unsafe {
+                core::ptr::read_unaligned(
+                    buf.as_ptr().add(obj_base + slot * nm::TRANSFORM_V_SIZE) as *const TransformV,
+                )
+            }
+        };
+
+        // Test +20 deg uphill, -20 deg downhill, and +28 deg staircase (flat tread normal [0,0,1]!).
+        let slope_cases: [(&str, f32, bool); 3] = [
+            ("Uphill +20deg", 20.0f32.to_radians(), false),
+            ("Downhill -20deg", (-20.0f32).to_radians(), false),
+            ("Stairs +28deg (flat tread normal)", 28.0f32.to_radians(), true),
+        ];
+
+        for (dive_name, axis) in dives {
+            let spine_w = compute_prone_spine_world(axis, basis_n);
+            for (slope_name, slope_rad, flat_tread_normal) in slope_cases {
+                let gz = 5.0f32;
+                let ped_z = gz + 0.96;
+                let dz = PRONE_PROBE_SPAN_M * slope_rad.tan();
+                let normal = if flat_tread_normal {
+                    Vec3::new(0.0, 0.0, 1.0)
+                } else {
+                    Vec3::new(
+                        -spine_w.x * slope_rad.sin(),
+                        -spine_w.y * slope_rad.sin(),
+                        slope_rad.cos(),
+                    )
+                };
+                let tgt = compute_prone_ground_target(
+                    ped_z,
+                    Some(GroundSample { z: gz, normal }),
+                    Some(gz + dz),
+                    Some(gz - dz),
+                    spine_w,
+                    0.0,
+                );
+                assert!(
+                    (tgt.slope_pitch_rad - slope_rad).abs() < 0.01,
+                    "{dive_name} {slope_name}: expected pitch {slope_rad}, got {}",
+                    tgt.slope_pitch_rad
+                );
+
+                for slot in 0..N {
+                    let xf = TransformV {
+                        rot: [0.0, 0.0, 0.0, 1.0],
+                        trans: [rest_pos[slot][0], rest_pos[slot][1], rest_pos[slot][2], 0.0],
+                        scale: [1.0, 1.0, 1.0, 0.0],
+                    };
+                    unsafe {
+                        core::ptr::write_unaligned(
+                            raw.as_mut_ptr().add(obj_base + slot * nm::TRANSFORM_V_SIZE)
+                                as *mut TransformV,
+                            xf,
+                        );
+                    }
+                }
+                let sample = roll_anim::RigidPoseSample {
+                    angle_rad: SHOOTDODGE_PRONE_ANGLE_RAD,
+                    drop_z: SHOOTDODGE_PRONE_DROP_Z,
+                };
+                let grounding = roll_anim::ProneGrounding {
+                    ground_w: 1.0,
+                    drop_adj_z: tgt.drop_z - SHOOTDODGE_PRONE_DROP_Z,
+                    slope_pitch_rad: tgt.slope_pitch_rad,
+                    slope_roll_rad: tgt.slope_roll_rad,
+                    crawl_stride: 0.0,
+                };
+                let aim_dir = [0.0, 1.0, 0.0];
+                let body_roll = roll_anim::compute_target_body_roll_rad(axis, aim_dir);
+                let (ok, _) = unsafe {
+                    roll_anim::apply_shootdodge_aim_pose_grounded_to_buffer(
+                        raw.as_mut_ptr() as usize,
+                        N,
+                        axis,
+                        sample,
+                        body_roll,
+                        0.0,
+                        aim_dir,
+                        grounding,
+                        &tiers,
+                        3,
+                        5,
+                        6,
+                        roll_anim::GroundedPoseSlots {
+                            pelvis: Some(0),
+                            ..roll_anim::GroundedPoseSlots::default()
+                        },
+                    )
+                };
+                assert!(ok);
+
+                // Centerline Feet-midpoint -> Pelvis vector must align parallel to the slope surface!
+                let pel = read_obj(&raw, 0).trans;
+                let lf = read_obj(&raw, 1).trans;
+                let rf = read_obj(&raw, 2).trans;
+                let mid_foot = [
+                    0.5 * (lf[0] + rf[0]),
+                    0.5 * (lf[1] + rf[1]),
+                    0.5 * (lf[2] + rf[2]),
+                ];
+                let dx_h = (pel[0] - mid_foot[0]) * spine_w.x + (pel[1] - mid_foot[1]) * spine_w.y;
+                let dz_body = pel[2] - mid_foot[2];
+                let body_pitch = dz_body.atan2(dx_h);
+                assert!(
+                    (body_pitch - slope_rad).abs() < 0.02,
+                    "{dive_name} {slope_name}: body pitch {:.3} missed slope {:.3}",
+                    body_pitch,
+                    slope_rad
+                );
+
+                // Weapon bone (`PH_R_Hand`) must STILL aim dead-on the live crosshair on slopes!
+                let ph_r = read_obj(&raw, 10);
+                let gun_fwd = quat_rotate_vec3(ph_r.rot, [0.0, 1.0, 0.0]);
+                let dot = gun_fwd[0] * aim_dir[0]
+                    + gun_fwd[1] * aim_dir[1]
+                    + gun_fwd[2] * aim_dir[2];
+                assert!(
+                    dot > 0.999,
+                    "{dive_name} {slope_name}: weapon aim drifted on slope (dot={dot})"
+                );
+            }
+        }
+
+        // Cross-slope lateral roll (+15 deg left side higher) and cliff/wall outlier rejection.
+        let side_rad = 15.0f32.to_radians();
+        let cross_tgt = compute_prone_ground_target(
+            10.96,
+            Some(GroundSample {
+                z: 10.0,
+                normal: Vec3::new(side_rad.sin(), 0.0, side_rad.cos()), // normal tilts +X -> left (-X) is higher!
+            }),
+            Some(10.0),
+            Some(10.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            0.0,
+        );
+        assert!((cross_tgt.slope_roll_rad - side_rad).abs() < 0.01);
+
+        // Cliff drop-off at head (-3.0 m) & wall spike at feet (+2.0 m) must both be rejected cleanly.
+        let outlier_tgt = compute_prone_ground_target(
+            10.96,
+            Some(GroundSample {
+                z: 10.0,
+                normal: Vec3::new(0.0, 0.0, 1.0),
+            }),
+            Some(7.0),  // cliff drop-off (> 0.55 m) -> ignored
+            Some(12.0), // wall spike (> 0.55 m) -> ignored
+            Vec3::new(0.0, 1.0, 0.0),
+            0.0,
+        );
+        assert!(outlier_tgt.slope_pitch_rad.abs() < 1e-4);
+    }
+
+    #[test]
+    fn v0120_curb_stair_ema_smoothing_and_walk_leg_neutralization() {
+        use viper::facial::TransformV;
+        use viper_rt::layout::game::native_mesh as nm;
+
+        // 1. Curb / stair step discontinuity smoothed at 60 FPS via exponential smoothing:
+        //    no single-frame pop, smooth monotonic convergence within ~250 ms.
+        let dt_s = 1.0f32 / 60.0;
+        let a_drop = roll_anim::exp_smooth_alpha(14.0, dt_s);
+        let a_slope = roll_anim::exp_smooth_alpha(11.0, dt_s);
+        let mut cur_drop = -0.87f32;
+        let target_drop = -0.71f32; // +0.16 m curb step-up
+        let mut cur_pitch = 0.0f32;
+        let target_pitch = 25.0f32.to_radians();
+        for _ in 0..20 {
+            let next_drop = cur_drop + (target_drop - cur_drop) * a_drop;
+            let next_pitch = cur_pitch + (target_pitch - cur_pitch) * a_slope;
+            assert!((next_drop - cur_drop).abs() < 0.04, "curb drop_z step too abrupt");
+            assert!((next_pitch - cur_pitch).abs() < 0.09, "stair pitch step too abrupt");
+            assert!(next_drop >= cur_drop - 1e-6);
+            assert!(next_pitch >= cur_pitch - 1e-6);
+            cur_drop = next_drop;
+            cur_pitch = next_pitch;
+        }
+        assert!((cur_drop - target_drop).abs() < 0.01);
+        assert!((cur_pitch - target_pitch).abs() < 0.02);
+
+        // 2. Standing aim-walk leg scissoring (+/-25 deg thigh stride, -35 deg knee bend) must be
+        //    neutralized flush onto the terrain plane during prone crawl while preserving exact
+        //    femur/tibia lengths and zero floor-clipping when rolled supine.
+        const N: usize = 14;
+        let tiers: [u8; N] = [0, 1, 2, 3, 3, 3, 3, 3, 4, 5, 5, 6, 7, 7];
+        let femur = 0.44f32;
+        let tibia = 0.44f32;
+        let a_l = 25.0f32.to_radians();
+        let a_r = (-25.0f32).to_radians();
+        let l_thigh = [-0.10f32, 0.0, -0.02];
+        let l_calf = [
+            l_thigh[0],
+            l_thigh[1] + femur * a_l.sin(),
+            l_thigh[2] - femur * a_l.cos(),
+        ];
+        let l_foot = [
+            l_calf[0],
+            l_calf[1] - tibia * (10.0f32.to_radians()).sin(),
+            l_calf[2] - tibia * (10.0f32.to_radians()).cos(),
+        ];
+        let r_thigh = [0.10f32, 0.0, -0.02];
+        let r_calf = [
+            r_thigh[0],
+            r_thigh[1] + femur * a_r.sin(),
+            r_thigh[2] - femur * a_r.cos(),
+        ];
+        let r_foot = [
+            r_calf[0],
+            r_calf[1] - tibia * (45.0f32.to_radians()).sin(),
+            r_calf[2] - tibia * (45.0f32.to_radians()).cos(),
+        ];
+        let walk_pos: [[f32; 3]; N] = [
+            [0.0, 0.0, 0.045],   // 0 Pelvis
+            [0.0, 0.0, 0.16],    // 1 Spine1
+            [0.0, 0.0, 0.40],    // 2 Spine3
+            [0.0, 0.0, 0.50],    // 3 Spine4
+            [0.0, 0.02, 0.68],   // 4 Head
+            [-0.08, 0.48, 0.46], // 5 L_Hand
+            [0.06, 0.52, 0.46],  // 6 R_Hand
+            [0.06, 0.64, 0.47],  // 7 PH_R_Hand
+            l_thigh,             // 8 L_Thigh
+            l_calf,              // 9 L_Calf
+            l_foot,              // 10 L_Foot
+            r_thigh,             // 11 R_Thigh
+            r_calf,              // 12 R_Calf
+            r_foot,              // 13 R_Foot
+        ];
+        let dist3 = |a: [f32; 3], b: [f32; 3]| -> f32 {
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        };
+        let mut raw = vec![0u8; (2 * N + 2) * nm::TRANSFORM_V_SIZE];
+        let obj_base = (N + 1) * nm::TRANSFORM_V_SIZE;
+        let read_p = |buf: &[u8], slot: usize| -> [f32; 3] {
+            let xf = unsafe {
+                core::ptr::read_unaligned(
+                    buf.as_ptr().add(obj_base + slot * nm::TRANSFORM_V_SIZE) as *const TransformV,
+                )
+            };
+            [xf.trans[0], xf.trans[1], xf.trans[2]]
+        };
+        let slots = roll_anim::GroundedPoseSlots {
+            pelvis: Some(0),
+            l_thigh: Some(8),
+            l_calf: Some(9),
+            l_foot: Some(10),
+            r_thigh: Some(11),
+            r_calf: Some(12),
+            r_foot: Some(13),
+        };
+        let sample = roll_anim::RigidPoseSample {
+            angle_rad: SHOOTDODGE_PRONE_ANGLE_RAD,
+            drop_z: SHOOTDODGE_PRONE_DROP_Z,
+        };
+
+        // Test both belly-down active crawl (`body_roll = 0`, `crawl_stride = +1.0`) AND supine
+        // crawl (`body_roll = PI`, `crawl_stride = +1.0`).
+        for &(label, body_roll, aim_dir) in &[
+            ("Belly-down crawl", 0.0f32, [0.0f32, 1.0, 0.0]),
+            ("Supine back-crawl", core::f32::consts::PI, [0.0f32, -1.0, 0.0]),
+        ] {
+            for slot in 0..N {
+                let xf = TransformV {
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                    trans: [walk_pos[slot][0], walk_pos[slot][1], walk_pos[slot][2], 0.0],
+                    scale: [1.0, 1.0, 1.0, 0.0],
+                };
+                unsafe {
+                    core::ptr::write_unaligned(
+                        raw.as_mut_ptr().add(obj_base + slot * nm::TRANSFORM_V_SIZE)
+                            as *mut TransformV,
+                        xf,
+                    );
+                }
+            }
+            let grounding = roll_anim::ProneGrounding {
+                ground_w: 1.0,
+                drop_adj_z: 0.0,
+                slope_pitch_rad: 0.0,
+                slope_roll_rad: 0.0,
+                crawl_stride: compute_crawl_stride(0.185, true), // peak left splay (~+1.0)
+            };
+            let (ok, _) = unsafe {
+                roll_anim::apply_shootdodge_aim_pose_grounded_to_buffer(
+                    raw.as_mut_ptr() as usize,
+                    N,
+                    [-1.0, 0.0, 0.0],
+                    sample,
+                    body_roll,
+                    0.0,
+                    aim_dir,
+                    grounding,
+                    &tiers,
+                    1,
+                    2,
+                    3,
+                    slots,
+                )
+            };
+            assert!(ok);
+
+            let pel = read_p(&raw, 0);
+            let lt = read_p(&raw, 8);
+            let lc = read_p(&raw, 9);
+            let lf = read_p(&raw, 10);
+            let rt = read_p(&raw, 11);
+            let rc = read_p(&raw, 12);
+            let rf = read_p(&raw, 13);
+
+            // Bone lengths must remain strictly invariant (< 1e-5 m)!
+            assert!((dist3(lt, lc) - femur).abs() < 1e-5, "{label}: L femur stretched");
+            assert!((dist3(lc, lf) - tibia).abs() < 1e-5, "{label}: L tibia stretched");
+            assert!((dist3(rt, rc) - femur).abs() < 1e-5, "{label}: R femur stretched");
+            assert!((dist3(rc, rf) - tibia).abs() < 1e-5, "{label}: R tibia stretched");
+
+            // Knees and feet must lie flush on the ground plane (NOT kicking +/-0.30 m vertically)!
+            assert!(
+                (lc[2] - pel[2]).abs() < 0.01,
+                "{label}: L knee z drifted from pelvis plane ({} vs {})",
+                lc[2],
+                pel[2]
+            );
+            assert!(
+                (rc[2] - pel[2]).abs() < 0.01,
+                "{label}: R knee z drifted from pelvis plane ({} vs {})",
+                rc[2],
+                pel[2]
+            );
+            assert!(
+                lf[2] >= pel[2] - 0.005 && lf[2] <= pel[2] + 0.06,
+                "{label}: L foot clipped underground or floated ({} vs pelvis {})",
+                lf[2],
+                pel[2]
+            );
+            assert!(
+                rf[2] >= pel[2] - 0.005 && rf[2] <= pel[2] + 0.06,
+                "{label}: R foot clipped underground or floated ({} vs pelvis {})",
+                rf[2],
+                pel[2]
+            );
+
+            // Belly-down left crawl stride splays L knee outward (-X) parallel to the ground;
+            // supine keeps both feet completely flat on the ground plane.
+            if body_roll.abs() < 0.1 {
+                assert!(lc[0] < lt[0] - 0.05, "belly-down crawl should splay L knee outward (-X)");
+            } else {
+                assert!(
+                    (lf[2] - pel[2]).abs() < 1e-3 && (rf[2] - pel[2]).abs() < 1e-3,
+                    "supine legs must stay completely flat on ground plane"
+                );
+            }
         }
     }
 }

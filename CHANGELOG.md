@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.20
+
+- **Fixed: Prone & Prone Crawl now hug the ground snugly on flat pavement, curbs, stairs, and hills — zero hovering or floating!**
+  - Root cause: `v0.1.19` used a static pelvis drop (`-0.72 m`) and an `82.5°` upward-tilted prone angle (`7.5°` short of horizontal) with airborne `18°` upward knee flex and no terrain slope alignment — leaving a `12–28 cm` air gap under the hips/stomach/thighs/legs (and even more on slopes or elevated crawl capsules), while GTA VI's underlying standing aim-walk leg stride rotated into vertical scissoring when crawling.
+  - **Live 3-Point Multi-Probe Terrain Grounding**: probes the ground surface under the pelvis (with surface normal), head/chest (`+0.55 m` along the prone spine), and knees/feet (`-0.55 m`) every prone tick, computing the exact object-space `drop_z` that seats the pelvis bone centerline flush at `ground_z + 0.135 m` belly-down/supine (blending smoothly to `ground_z + 0.175 m` when side-lying for lateral hip width) regardless of ped height (Jason, Lucia, footwear, or capsule clearance).
+  - **Full Slope Pitch & Cross-Slope Roll Alignment**: sets base prone posture to true `90.0°` (`FRAC_PI_2`) parallel to the ground and aligns both longitudinal slope pitch (`±31.5°`, covering hills, ramps, beach slopes, and staircases even when a single stair tread has a flat upward normal) and cross-slope lateral roll (`±24°`), with outlier filtering against walls/cliffs (`> 0.55 m`) and render-FPS EMA smoothing (`11–14 /s`) so curbs and stairs glide smoothly with zero jitter.
+  - **Grounded Walk-Stride Leg Neutralization & Horizontal Low-Crawl Articulation**: anchors the pelvis pivot to the live `SKEL_Pelvis` bone (zero aim/walk bobbing), neutralizes GTA VI's underlying standing aim-walk thigh/calf strides flat onto the terrain plane (with zero bone stretching `< 1e-5 m` and zero downward calf clipping when supine), and adds a subtle ground-parallel alternating horizontal knee splay while belly-crawling.
+  - Preserves `v0.1.19`'s `CHairInstance_GetBounds` strand-hair sync (Lucia's & Jason's hair tracks the lower grounded head height cleanly), `v0.1.18`'s tucked Combat Roll, `v0.1.17`'s 360° upper-body & weapon aim (`PH_R_Hand` stays dead-on crosshair on slopes), and `v0.1.16`'s `SecMotion` cloth sync.
+
 ## v0.1.19
 
 - **Fixed: Lucia's (and Jason's) strand hair no longer floats in mid-air like a detached wig during Dive, Prone, or Combat Roll!**
